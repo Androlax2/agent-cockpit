@@ -1078,7 +1078,7 @@ class GateGapTests(unittest.TestCase):
             "compatibility",
         )
         compatibility = re.search(r"\n  compatibility:\n((?:    [^\n]*\n|\n)*)", workflow)[1]
-        self.assertIn("needs: [plan, build]", compatibility)
+        self.assertIn("needs: [release-changes, plan, build]", compatibility)
         self.assertIn("make release-compatibility", workflow)
 
     def test_beta_keeps_only_the_macos_restoration_gap(self):
@@ -1143,12 +1143,12 @@ class GateGapTests(unittest.TestCase):
                 self.assertIn(job, needed)
 
 
-def pull_request_paths():
-    paths = re.search(
-        r"\n  pull_request:\n    paths:\n((?:      - [^\n]*\n)*)", RELEASE_WORKFLOW.read_text()
-    )
-    assert paths, "expected the pull_request trigger's paths"
-    return re.findall(r"- (\S+)", paths[1])
+def release_files():
+    """The release machinery: a change to one runs every pull request job of release.yml."""
+    spec = importlib.util.spec_from_file_location("ci_jobs", ROOT / "tools/ci-jobs.py")
+    ci_jobs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ci_jobs)
+    return ci_jobs.RELEASE_FILES
 
 
 class KnownGapsTests(unittest.TestCase):
@@ -1247,9 +1247,15 @@ class KnownGapsTests(unittest.TestCase):
 
 
 class ReleaseTriggerTests(unittest.TestCase):
-    def test_pull_requests_start_the_release_workflow_only_for_its_own_machinery(self):
+    def test_a_path_filter_never_keeps_upgrade_gate_from_reporting(self):
+        # A required check that a `paths` filter keeps from starting stays "Expected" (#1459).
+        trigger = re.search(r"\n  pull_request:\n((?:    [^\n]*\n)*)", RELEASE_WORKFLOW.read_text())
+        self.assertIsNotNone(trigger, "expected the pull_request trigger")
+        self.assertNotRegex(trigger[1], r"paths(-ignore)?:|branches(-ignore)?:")
+
+    def test_only_the_release_machinery_runs_every_pull_request_job(self):
         self.assertEqual(
-            set(pull_request_paths()),
+            set(release_files()),
             {
                 ".github/workflows/release.yml",
                 ".github/workflows/prerelease.yml",
@@ -1299,8 +1305,8 @@ class ReleaseTriggerTests(unittest.TestCase):
             },
         )
 
-    def test_every_pull_request_path_exists(self):
-        for path in pull_request_paths():
+    def test_every_release_machinery_path_exists(self):
+        for path in release_files():
             with self.subTest(path=path):
                 self.assertTrue((ROOT / path).is_file())
 

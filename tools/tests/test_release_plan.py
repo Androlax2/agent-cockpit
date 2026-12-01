@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_workflow_drafts import allows, job_conditions
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 REQUIRED = {
@@ -34,6 +36,170 @@ def command(*arguments):
 
 def job(name):
     return re.search(rf"\n  {name}:\n((?:    [^\n]*\n|\n)*)", WORKFLOW.read_text())[1]
+
+
+def release_selection(*arguments, changed_paths=()):
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tools/ci-jobs.py"), "--release", *arguments],
+        input="".join(f"{path}\n" for path in changed_paths),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def needed_jobs(name):
+    needs = re.search(r"^    needs: (.*)$", job(name), re.MULTILINE)
+    return re.findall(r"[\w-]+", needs[1]) if needs else []
+
+
+def pull_request_run(selected, failing=(), cancelled=False):
+    """Each job's result in a ready pull request's run, from release.yml's `needs` and `if`.
+    As in GitHub, a job without a status function runs only after every needed job passed."""
+    conditions = job_conditions(WORKFLOW.read_text())
+    context = {
+        "github.event_name": "pull_request",
+        "github.event.pull_request.draft": False,
+        "needs.plan.outputs.tag": "",
+        **{f"needs.release-changes.outputs.{key}": value for key, value in selected.items()},
+    }
+    results = {}
+
+    def result_of(name):
+        if name not in results:
+            needs_passed = all([result_of(needed) == "success" for needed in needed_jobs(name)])
+            condition = conditions[name]
+            checks_status = "always()" in condition or "cancelled()" in condition
+            runs = (needs_passed or checks_status) and allows(condition, context, cancelled)
+            ran = "failure" if name in failing else "success"
+            results[name] = ran if runs else "skipped"
+        return results[name]
+
+    for name in conditions:
+        result_of(name)
+    return results
+
+
+def ran(results):
+    return {name for name, result in results.items() if result != "skipped"}
+
+
+def gate_exit_code(results, selected):
+    """Runs upgrade-gate's own script, with its `env` filled from the run's results."""
+    gate = job("upgrade-gate")
+    environment = {"PATH": os.environ["PATH"]}
+    for name, needed, field in re.findall(
+        r"^          (\w+): \$\{\{ needs\.([\w-]+)\.([\w.]+) \}\}$", gate, re.MULTILINE
+    ):
+        if field == "result":
+            environment[name] = results[needed]
+        else:
+            environment[name] = selected.get(field.removeprefix("outputs."), "")
+    script = re.search(r"\n        run: \|\n((?:          [^\n]*\n?)+)", gate)[1]
+    return subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script],
+        env=environment,
+        capture_output=True,
+        check=False,
+    ).returncode
+
+
+# What upgrade-sessions needs to run, and the two jobs that select it and report it.
+UPGRADE_CHAIN = {
+    "release-changes",
+    "plan",
+    "build",
+    "upgrade-baseline",
+    "upgrade-sessions",
+    "upgrade-gate",
+}
+
+
+class UpgradeGateTests(unittest.TestCase):
+    def test_a_change_outside_the_selection_passes_the_gate_without_running_the_upgrade(self):
+        for path in [
+            "docs/RELEASING.md",
+            "README.md",
+            "site/src/components/Search.tsx",
+            "apps/cockpit/src/lib.rs",
+            ".github/workflows/ci.yml",
+        ]:
+            with self.subTest(path=path):
+                selected = release_selection(changed_paths=[path])
+                results = pull_request_run(selected)
+                self.assertEqual(ran(results), {"release-changes", "upgrade-gate"})
+                self.assertEqual(gate_exit_code(results, selected), 0)
+
+    def test_a_change_to_what_the_candidate_is_built_from_runs_only_the_upgrade_chain(self):
+        for path in [
+            # PR #1457: the sandbox default broke upgrade-sessions.
+            "crates/cockpit-config/src/lib.rs",
+            "crates/cockpit-sandbox/src/native.rs",
+            "crates/cockpit-sessions/src/model.rs",
+            "crates/cockpit-tmux/Cargo.toml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "tools/ci-jobs.py",
+            "tools/tests/test_workflow_drafts.py",
+        ]:
+            with self.subTest(path=path):
+                selected = release_selection(changed_paths=["docs/README.md", path])
+                results = pull_request_run(selected)
+                self.assertEqual(ran(results), UPGRADE_CHAIN)
+                self.assertEqual(gate_exit_code(results, selected), 0)
+
+    def test_a_release_machinery_change_runs_every_pull_request_job(self):
+        results = pull_request_run(release_selection(changed_paths=["tools/release_upgrade.py"]))
+        tag_only = {"draft", "gate", "publish", "deb", "publish-apt"}
+        self.assertEqual(ran(results), set(job_conditions(WORKFLOW.read_text())) - tag_only)
+
+    def test_the_gate_fails_when_a_selected_upgrade_does_not_pass(self):
+        selected = release_selection(changed_paths=["crates/cockpit-daemon/src/serve.rs"])
+        for broken in ["plan", "build", "upgrade-baseline", "upgrade-sessions"]:
+            with self.subTest(broken=broken):
+                results = pull_request_run(selected, failing={broken})
+                self.assertNotEqual(gate_exit_code(results, selected), 0)
+
+    def test_cancelling_the_run_fails_the_gate_instead_of_skipping_it(self):
+        # GitHub counts a skipped required check as passed.
+        selected = release_selection(changed_paths=["crates/cockpit-daemon/src/serve.rs"])
+        results = pull_request_run(selected, failing={"upgrade-sessions"}, cancelled=True)
+        self.assertEqual(results["upgrade-gate"], "success", "the gate job must run")
+        results["upgrade-sessions"] = "cancelled"
+        self.assertNotEqual(gate_exit_code(results, selected), 0)
+
+    def test_a_path_git_quotes_selects_every_job(self):
+        quoted = '"crates/cockpit-config/src/tab\\there.rs"'
+        self.assertEqual(
+            release_selection(changed_paths=[quoted]), {"release": "true", "upgrade": "true"}
+        )
+
+    def test_the_gate_reports_and_fails_when_the_selection_fails(self):
+        results = pull_request_run({}, failing={"release-changes"})
+        self.assertEqual(ran(results), {"release-changes", "upgrade-gate"})
+        self.assertNotEqual(gate_exit_code(results, {}), 0)
+
+    def test_the_gate_fails_on_a_selection_it_cannot_read(self):
+        results = pull_request_run({})
+        self.assertNotEqual(gate_exit_code(results, {}), 0)
+
+    def test_every_run_without_a_change_set_selects_every_job(self):
+        everything = {"release": "true", "upgrade": "true"}
+        self.assertEqual(release_selection("--all"), everything)
+        self.assertEqual(release_selection(), everything)
+
+    def test_the_selection_reads_the_pull_request_s_own_diff(self):
+        selection = job("release-changes")
+        self.assertIn(
+            'git diff --name-only --no-renames "$BASE_SHA...HEAD" '
+            '| python3 tools/ci-jobs.py --release >> "$GITHUB_OUTPUT"',
+            selection,
+        )
+        self.assertIn('python3 tools/ci-jobs.py --release --all >> "$GITHUB_OUTPUT"', selection)
+        self.assertIn("fetch-depth: 0", selection)
 
 
 class ReleasePlanTests(unittest.TestCase):
