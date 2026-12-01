@@ -21,7 +21,7 @@ Every ready pull request starts it, and its `release-changes` job picks what run
 | The pull request changes | What runs |
 | --- | --- |
 | The release machinery (`RELEASE_FILES`) | Every pull request job |
-| Only what the candidate is built from: `crates/`, the Cargo manifests and lockfile, `.cargo/`, `rust-toolchain.toml`; or the selector and the job evaluator its tests import | `plan`, `build`, `upgrade-baseline`, `upgrade-sessions` |
+| Only what the candidate's programs are built from: `crates/`, the Cargo manifests and lockfile, `.cargo/`, `rust-toolchain.toml`; or the selector and the job evaluator its tests import | `plan`, `build`, `upgrade-baseline`, `upgrade-sessions` |
 | Anything else | Nothing more |
 
 The `upgrade-gate` check reports in all three cases, so a ruleset can require it (#1459). It

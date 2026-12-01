@@ -23,7 +23,7 @@ def job_conditions(text):
     return conditions
 
 
-def allows(expression, context):
+def allows(expression, context, cancelled=False):
     """Evaluate the workflows' boolean conditions, not steps or an Actions scheduler."""
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
     expression = re.sub(
@@ -33,11 +33,11 @@ def allows(expression, context):
     )
     expression = expression.replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"!(?!=)", " not ", expression)
-    # No run is cancelled here: `!cancelled()` holds, as in a run nobody cancelled.
     names = {
         "true": True,
         "false": False,
-        "cancelled": lambda: False,
+        "always": lambda: True,
+        "cancelled": lambda: cancelled,
         "fromJSON": json.loads,
         "contains": lambda collection, item: item in collection,
     }

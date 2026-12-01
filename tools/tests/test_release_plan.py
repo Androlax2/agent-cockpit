@@ -54,7 +54,7 @@ def needed_jobs(name):
     return re.findall(r"[\w-]+", needs[1]) if needs else []
 
 
-def pull_request_run(selected, failing=()):
+def pull_request_run(selected, failing=(), cancelled=False):
     """Each job's result in a ready pull request's run, from release.yml's `needs` and `if`.
     As in GitHub, a job without a status function runs only after every needed job passed."""
     conditions = job_conditions(WORKFLOW.read_text())
@@ -70,7 +70,8 @@ def pull_request_run(selected, failing=()):
         if name not in results:
             needs_passed = all([result_of(needed) == "success" for needed in needed_jobs(name)])
             condition = conditions[name]
-            runs = (needs_passed or "cancelled()" in condition) and allows(condition, context)
+            checks_status = "always()" in condition or "cancelled()" in condition
+            runs = (needs_passed or checks_status) and allows(condition, context, cancelled)
             ran = "failure" if name in failing else "success"
             results[name] = ran if runs else "skipped"
         return results[name]
@@ -161,6 +162,20 @@ class UpgradeGateTests(unittest.TestCase):
             with self.subTest(broken=broken):
                 results = pull_request_run(selected, failing={broken})
                 self.assertNotEqual(gate_exit_code(results, selected), 0)
+
+    def test_cancelling_the_run_fails_the_gate_instead_of_skipping_it(self):
+        # GitHub counts a skipped required check as passed.
+        selected = release_selection(changed_paths=["crates/cockpit-daemon/src/serve.rs"])
+        results = pull_request_run(selected, failing={"upgrade-sessions"}, cancelled=True)
+        self.assertEqual(results["upgrade-gate"], "success", "the gate job must run")
+        results["upgrade-sessions"] = "cancelled"
+        self.assertNotEqual(gate_exit_code(results, selected), 0)
+
+    def test_a_path_git_quotes_selects_every_job(self):
+        quoted = '"crates/cockpit-config/src/tab\\there.rs"'
+        self.assertEqual(
+            release_selection(changed_paths=[quoted]), {"release": "true", "upgrade": "true"}
+        )
 
     def test_the_gate_reports_and_fails_when_the_selection_fails(self):
         results = pull_request_run({}, failing={"release-changes"})

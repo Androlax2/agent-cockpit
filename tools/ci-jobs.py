@@ -131,9 +131,10 @@ RELEASE_FILES = [
     "tools/tests/test_install_script.py",
 ]
 
-# What else runs the live upgrade: whatever the candidate's programs are built from. The daemon
-# and CLI depend on almost every crate, and a default in any of them can change how a session
-# launches or reattaches (PR #1457, in cockpit-config), so no list of "launch crates".
+# What else runs the live upgrade: whatever the candidate's programs are built from, so not
+# the README and LICENSE packaged beside them. The daemon and CLI depend on almost every crate,
+# and a default in any of them can change how a session launches or reattaches (PR #1457, in
+# cockpit-config), so there is no list of "launch crates".
 UPGRADE_FOLDERS = ("crates/", ".cargo/")
 UPGRADE_FILES = [
     "Cargo.toml",
@@ -146,7 +147,9 @@ UPGRADE_FILES = [
 
 
 def release_jobs_for(changed_paths):
-    runs_release = not changed_paths or any(path in RELEASE_FILES for path in changed_paths)
+    # git quotes a path with unusual characters, which would then match nothing below.
+    is_unreadable = not changed_paths or any(path.startswith('"') for path in changed_paths)
+    runs_release = is_unreadable or any(path in RELEASE_FILES for path in changed_paths)
     runs_upgrade = runs_release or any(
         path.startswith(UPGRADE_FOLDERS) or path in UPGRADE_FILES for path in changed_paths
     )
