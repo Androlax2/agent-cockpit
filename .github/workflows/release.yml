@@ -3,60 +3,16 @@ name: Release
 # A release tag (docs/RELEASING.md) builds every archive, attests them, drafts the GitHub
 # Release with every asset, runs report 13's gate on the tagged commit, and publishes last.
 # The nightly schedule and a manual dispatch (the build before a tag) run the same build and
-# install checks as a dry run: no tag, attestation, draft or release. Pull requests start it
-# only when they change the release machinery itself; ci.yml builds and tests crate changes.
+# install checks as a dry run: no tag, attestation, draft or release. Every pull request starts
+# it, so upgrade-gate always reports: release-changes (tools/ci-jobs.py --release) runs every
+# job for a release machinery change, only the chain to upgrade-sessions for a change to what
+# the candidate is built from, and nothing else otherwise. ci.yml builds and tests crates.
 # Tool choices and why nightlies are not a release: docs/decisions/2026-10-31-96-release-tooling.md.
 
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - .github/workflows/prerelease.yml
-      - tools/release.py
-      - tools/tests/test_release.py
-      - tools/tests/test_release_plan.py
-      - cliff.toml
-      - tools/changelog.py
-      - Makefile
-      - tools/release_upgrade.py
-      - tools/tests/test_release_upgrade.py
-      - crates/cockpit-daemon/tests/candidate/mod.rs
-      - crates/cockpit-daemon/tests/common/mod.rs
-      - crates/cockpit-daemon/tests/real_daemon/mod.rs
-      - crates/cockpit-daemon/tests/latency.rs
-      - crates/cockpit-daemon/tests/latency/termination_evidence.rs
-      - crates/cockpit-daemon/tests/protocol.rs
-      - crates/cockpit-daemon/tests/restart_reattach.rs
-      - crates/cockpit-daemon/tests/session_restore_crash.rs
-      - crates/cockpit-turso/tests/migrations.rs
-      - crates/cockpit-claude/tested-versions.txt
-      - crates/cockpit-codex/tested-versions.txt
-      - crates/cockpit-opencode/tested-versions.txt
-      - crates/cockpit-qwen/tested-versions.txt
-      - packaging/aur/ci-install.sh
-      - packaging/aur/render.py
-      - packaging/aur/torlek-bin/PKGBUILD.in
-      - packaging/aur/torlek-bin/PKGBUILD
-      - packaging/aur/torlek-bin/.SRCINFO
-      - packaging/aur/torlek-bin/torlek-bin.install
-      - crates/cockpit-containers/units/torlek-engine-masks.socket
-      - crates/cockpit-containers/units/torlek-engine-masks@.service
-      - tools/tests/test_aur_package.py
-      - tools/tests/fake_systemd_host.py
-      - packaging/windows/ci-analyze.ps1
-      - packaging/windows/ci-install.ps1
-      - packaging/windows/install-in-wsl.sh
-      - packaging/windows/render.py
-      - packaging/windows/scoop/torlek.json.in
-      - packaging/windows/torlek-wsl.ps1
-      - packaging/windows/torlek.ps1
-      - tools/tests/test_windows_package.py
-      - install.sh
-      - packaging/install/ci-install.sh
-      - tools/tests/fake_release_server.py
-      - tools/tests/test_install_script.py
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     # Nightly from main: a dry run whose archives stay as workflow artifacts (#179).
@@ -82,9 +38,35 @@ defaults:
     shell: bash
 
 jobs:
+  # Which jobs this change needs; a tag, the nightly and a dispatch run every job.
+  release-changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.select.outputs.release }}
+      upgrade: ${{ steps.select.outputs.upgrade }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select the release jobs this change needs
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git diff --name-only --no-renames "$BASE_SHA...HEAD" | python3 tools/ci-jobs.py --release >> "$GITHUB_OUTPUT"
+          else
+            python3 tools/ci-jobs.py --release --all >> "$GITHUB_OUTPUT"
+          fi
+
   # The tag's version and channel, checked against every rule on the tagged commit.
   plan:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: release-changes
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.upgrade == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -132,8 +114,8 @@ jobs:
         run: python3 tools/release.py release-plan --version "$VERSION" --channel "$CHANNEL" | tee -a "$GITHUB_OUTPUT"
   # git-cliff's notes over the range release.py chose; only the draft waits for them.
   notes:
-    needs: plan
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [release-changes, plan]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -240,8 +222,8 @@ jobs:
   # Report 13's clean install: unpack into a fresh prefix, check every file against the
   # manifest, `torlek version --all`, and the daemon's start on an empty home.
   install:
-    needs: [plan, build]
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [release-changes, plan, build]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.install_matrix) }}
@@ -270,8 +252,8 @@ jobs:
   # gate the tag (docs/decisions/2026-11-06-562-committed-aur-recipe.md); the AUR checklist
   # requires this job's success for the release it submits.
   install-arch:
-    needs: [plan, assemble]
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [release-changes, plan, assemble]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
@@ -301,7 +283,8 @@ jobs:
   # docs/packaging/aur.md). It needs no job of this run, and a tag's run leaves it out: the
   # recipe names an earlier release, whose failure would only hide the candidate's results.
   install-arch-published:
-    if: github.event_name != 'push' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: release-changes
+    if: (github.event_name != 'push' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)) && needs.release-changes.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
@@ -316,8 +299,8 @@ jobs:
   # WSL2 has no archive of its own: it installs the Linux x86_64 one (report 13). Setup as in
   # ci.yml's greenfield-wsl2 job (docs/decisions/2026-10-31-27-wsl2-proven-in-ci.md).
   install-wsl2:
-    needs: [plan, build]
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [release-changes, plan, build]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     defaults:
@@ -357,8 +340,8 @@ jobs:
   # route is unpublished and does not gate the tag (docs/decisions/2026-11-03-565-scoop-bucket-winget-needs-native-launcher.md);
   # the publication checklist requires this job's success for the release it renders.
   install-scoop:
-    needs: [plan, assemble]
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [release-changes, plan, assemble]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
@@ -404,8 +387,8 @@ jobs:
 
   # Protocol skew/restart use the archive; migration/crash fixtures use its source revision.
   compatibility:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: [plan, build]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
+    needs: [release-changes, plan, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     steps:
@@ -452,8 +435,8 @@ jobs:
 
   # A fixed five-minute run, at most two build stand-ins, against the same archive.
   responsiveness:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: [plan, build]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
+    needs: [release-changes, plan, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     steps:
@@ -526,8 +509,8 @@ jobs:
           if-no-files-found: error
 
   upgrade:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: [plan, build, upgrade-baseline]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
+    needs: [release-changes, plan, build, upgrade-baseline]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.install_matrix) }}
@@ -556,8 +539,8 @@ jobs:
           COCKPIT_CANDIDATE_ROOT="${roots[0]}" make release-upgrade
 
   upgrade-wsl2:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: [plan, build, upgrade-baseline]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
+    needs: [release-changes, plan, build, upgrade-baseline]
     runs-on: windows-2025
     timeout-minutes: 20
     defaults:
@@ -630,11 +613,34 @@ jobs:
           python3 tools/release_upgrade.py sessions --candidate "${roots[0]}" \
             --revision "$REVISION" --downloads baseline/linux-x86_64
 
+  # The check a ruleset can require (#1459): it reports on every ready pull request, and passes
+  # when the change selects no upgrade or upgrade-sessions passed. Without `!cancelled()` a
+  # failed build would skip this job, and a skipped required check counts as passed.
+  upgrade-gate:
+    needs: [release-changes, upgrade-sessions]
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the live upgrade to pass when this change selects it
+        env:
+          CHANGES: ${{ needs.release-changes.result }}
+          SELECTED: ${{ needs.release-changes.outputs.upgrade }}
+          SESSIONS: ${{ needs.upgrade-sessions.result }}
+        run: |
+          echo "changes: $CHANGES, selected: $SELECTED, upgrade-sessions: $SESSIONS"
+          test "$CHANGES" = success
+          if [ "$SELECTED" != true ]; then
+            test "$SELECTED" = false
+            exit 0
+          fi
+          test "$SESSIONS" = success
+
   # Checksums over every archive and install.sh (#1047), so the draft attests both; with the
   # archive-* artifacts, the nightly's download.
   assemble:
-    needs: [plan, build]
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [release-changes, plan, build]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -667,7 +673,8 @@ jobs:
 
   # install.sh's own tests (#1047) under the runner's /bin/sh, dash, which they require here.
   install-script-test:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: release-changes
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -684,8 +691,8 @@ jobs:
   # `torlek doctor` (docs/packaging/install-script.md). Not in publish's needs: the README's
   # one-liner does not gate the tag, as the AUR route does not.
   install-script:
-    needs: [plan, assemble]
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [release-changes, plan, assemble]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.release-changes.outputs.release == 'true'
     strategy:
       fail-fast: false
       matrix:

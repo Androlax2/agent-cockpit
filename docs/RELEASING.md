@@ -14,9 +14,25 @@ cargo-dist. The version source, tag grammar, changelog and channel promises here
 contract.
 
 The release workflow runs on release tags. Its nightly schedule and a manual dispatch, the
-build before a tag, run it as a dry run: built and installed, never attested or released. A
-pull request starts it only when it changes the release machinery itself (the workflow's
-`pull_request` paths); `ci.yml` builds and tests crate changes.
+build before a tag, run it as a dry run: built and installed, never attested or released.
+Every ready pull request starts it, and its `release-changes` job picks what runs
+([tools/ci-jobs.py](../tools/ci-jobs.py) `--release`); `ci.yml` builds and tests crate changes.
+
+| The pull request changes | What runs |
+| --- | --- |
+| The release machinery (`RELEASE_FILES`) | Every pull request job |
+| Only what the candidate is built from: `crates/`, the Cargo manifests and lockfile, `.cargo/`, `rust-toolchain.toml`; or the selector and the job evaluator its tests import | `plan`, `build`, `upgrade-baseline`, `upgrade-sessions` |
+| Anything else | Nothing more |
+
+The `upgrade-gate` check reports in all three cases, so a ruleset can require it (#1459). It
+passes when the change selects no upgrade or `upgrade-sessions` passed, and fails when the
+selection or a selected upgrade does not. A pull request run is a dry run: it keeps a running
+session through a restart of the candidate onto itself and prints `upgrade=not-run`.
+
+The upgrade selection takes all of `crates/` instead of a list of launch and reattach crates.
+The daemon and CLI depend on almost every crate, and a default in any of them can change how
+a session launches: #1457 changed the sandbox default in `cockpit-config` and broke
+`upgrade-sessions`.
 
 ## Release App setup
 

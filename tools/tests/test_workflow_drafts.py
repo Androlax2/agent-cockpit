@@ -58,6 +58,8 @@ def context(event, draft=False, branch="feature/example", ref="refs/heads/main",
         "needs.changes.outputs.greenfield": selected,
         "needs.changes.outputs.platform": selected,
         "needs.changes.outputs.docs": selected,
+        "needs.release-changes.outputs.release": selected,
+        "needs.release-changes.outputs.upgrade": selected,
         "needs.languages.outputs.languages": '["rust", "actions"]',
         "needs.plan.outputs.tag": "v0.1.0-alpha.1" if event == "push" else "",
     }
@@ -134,6 +136,8 @@ class DraftWorkflowTests(unittest.TestCase):
                 "upgrade",
                 "upgrade-wsl2",
                 "upgrade-sessions",
+                "release-changes",
+                "upgrade-gate",
             },
             "release-plz.yml": {"check"},
         }
@@ -187,6 +191,7 @@ class DraftWorkflowTests(unittest.TestCase):
                     "upgrade",
                     "upgrade-wsl2",
                     "upgrade-sessions",
+                    "release-changes",
                 },
             ),
             (
@@ -211,6 +216,7 @@ class DraftWorkflowTests(unittest.TestCase):
                     "upgrade",
                     "upgrade-wsl2",
                     "upgrade-sessions",
+                    "release-changes",
                 },
             ),
             (
@@ -235,6 +241,7 @@ class DraftWorkflowTests(unittest.TestCase):
                     "upgrade",
                     "upgrade-wsl2",
                     "upgrade-sessions",
+                    "release-changes",
                 },
             ),
         ]
