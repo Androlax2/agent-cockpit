@@ -10,6 +10,10 @@ use cockpit_agent_context::{
 };
 use sha2::{Digest, Sha256};
 
+/// FIPS 180-2's long vector, one million `a`: many reads of the stream, a digest known
+/// apart from this code.
+const MILLION_A_SHA256: &str = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+
 fn write(root: &Path, relative: &str, text: &str) {
     let path = root.join(relative);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -165,6 +169,17 @@ fn a_symbolic_link_to_a_guidance_file_is_hashed_as_the_file_it_names() {
     let entries = discover_guidance(&search(home.path(), project.path(), true));
 
     assert_eq!(entries[0].sha256, Some(sha256_hex("shared\n")));
+}
+
+#[test]
+fn a_large_guidance_file_is_hashed_whole() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write(project.path(), "AGENTS.md", &"a".repeat(1_000_000));
+
+    let entries = discover_guidance(&search(home.path(), project.path(), true));
+
+    assert_eq!(entries[0].sha256.as_deref(), Some(MILLION_A_SHA256));
 }
 
 #[test]

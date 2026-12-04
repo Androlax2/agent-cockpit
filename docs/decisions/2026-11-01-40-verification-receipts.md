@@ -58,3 +58,8 @@ opened segment by segment with `O_NOFOLLOW`, and any symbolic link is refused.
   `Cargo.lock`.
 - **Rejected:** opening first and comparing `/proc/self/fd` (Linux) or `F_GETPATH` (macOS)
   with the root: two platform paths and a comparison by name that renames still race.
+
+## Revisited 2026-12-04 (#1464)
+
+Decided by Theo: `cockpit-verification` moves to **`sha2 = "=0.11.1"`** with
+`cockpit-approvals`; artifact fingerprints are unchanged.

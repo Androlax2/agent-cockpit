@@ -14,3 +14,9 @@ instead of hand-written replacements.
   `setsid` and `ioctl_tiocsctty` for the session leader, `std` the `OwnedFd`/`OsString`
   conversions. `cockpit-processes` already enables both on the same pin.
 - `cargo deny` (`make crates-deny`) stays green with these pins.
+
+## Revisited 2026-12-04 (#1464)
+
+Decided by Theo: the pins move to **`sha2 = "=0.11.1"`** (`digest 0.11.3`,
+`block-buffer 0.12.1`) and **`regex = "=1.13.2"`**. sha2 0.11's hasher is no `io::Write`, so
+a file is read in blocks into `update`; the digests are unchanged.
