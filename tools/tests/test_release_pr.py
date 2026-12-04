@@ -122,14 +122,17 @@ def ssh_fixture_environment(fixture, parent):
         "for required in ('StrictHostKeyChecking=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none', 'ForwardAgent=no', 'BatchMode=yes', 'GlobalKnownHostsFile=/dev/null', 'HostKeyAlgorithms=ssh-ed25519'):\n"
         "    assert required in arguments, required\n"
         "private = pathlib.Path(arguments[arguments.index('-i') + 1])\n"
-        "assert private.read_text() == 'fixture-ssh-key\\n'\n"
+        "assert private.read_text() == 'fixture-ssh-private-key\\n'\n"
         "assert private.stat().st_mode & 0o777 == 0o600\n"
         "known = pathlib.Path(next(value.split('=', 1)[1] for value in arguments if value.startswith('UserKnownHostsFile=')))\n"
         "assert known.read_text() == 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\\n'\n"
         "pathlib.Path(os.environ['FIXTURE_SSH_RECORD']).write_text(json.dumps([str(private), str(known)]))\n"
         "if os.environ.get('FIXTURE_SSH_FAIL') == '1':\n"
-        "    print('fixture-ssh-key', file=sys.stderr)\n"
+        "    print('fixture-ssh-private-key', file=sys.stderr)\n"
         "    sys.exit(1)\n"
+        "if os.environ.get('FIXTURE_SSH_UNKNOWN_KEY') == '1':\n"
+        "    print('git@github.com: Permission denied (publickey).', file=sys.stderr)\n"
+        "    sys.exit(255)\n"
         "os.execvp('git-receive-pack', ['git-receive-pack', os.environ['FIXTURE_GIT_REMOTE']])\n"
     )
     executable.chmod(0o700)
@@ -138,7 +141,7 @@ def ssh_fixture_environment(fixture, parent):
         "GIT_CONFIG_COUNT": "0",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
-        "PROPOSAL_GIT_SSH_KEY": "fixture-ssh-key\n",
+        "PROPOSAL_GIT_SSH_KEY": "fixture-ssh-private-key\n",
         "FIXTURE_GIT_REMOTE": str(fixture.remote),
         "FIXTURE_SSH_RECORD": str(parent / "ssh-record.json"),
     }
@@ -248,6 +251,58 @@ class ChangelogTests(unittest.TestCase):
                     check=True,
                 )
                 self.assertEqual(result.stdout, expected)
+
+
+def failing_command(stderr_text):
+    return [sys.executable, "-c", f"import sys; sys.stderr.write({stderr_text!r}); sys.exit(2)"]
+
+
+class CommandRefusalTests(unittest.TestCase):
+    def refusal(self, stderr_text):
+        with self.assertRaises(proposal.Refusal) as caught:
+            proposal.run(failing_command(stderr_text), ROOT, shown_command="git fetch origin")
+        return str(caught.exception)
+
+    def test_refusal_redacts_each_publication_secret_from_stderr(self):
+        for name in ("PROPOSAL_GIT_SSH_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+            with (
+                self.subTest(name=name),
+                patch.dict(os.environ, {name: "fixture-secret-value-1466\n"}),
+            ):
+                message = self.refusal("helper echoed fixture-secret-value-1466")
+                self.assertNotIn("fixture-secret-value-1466", message)
+                self.assertIn("git fetch origin failed (exit 2)", message)
+                self.assertIn("helper echoed [redacted]", message)
+
+    def test_refusal_keeps_stderr_that_merely_contains_a_short_key_line(self):
+        with patch.dict(os.environ, {"PROPOSAL_GIT_SSH_KEY": "fixture-ssh-private-key\nAA\n"}):
+            self.assertIn("AAAA unrelated host text", self.refusal("AAAA unrelated host text"))
+
+    def test_refusal_stderr_lines_cannot_start_a_workflow_command(self):
+        message = self.refusal("first\n::add-mask::fixture\n")
+        self.assertFalse(any(line.startswith("::") for line in message.splitlines()))
+        self.assertIn("| ::add-mask::fixture", message)
+
+    def test_timed_out_command_is_named(self):
+        with (
+            patch.object(
+                proposal.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 300)
+            ),
+            self.assertRaises(proposal.Refusal) as caught,
+        ):
+            proposal.run(["git", "push"], ROOT, shown_command="git push origin")
+        self.assertEqual(str(caught.exception), "git push origin timed out after 300s")
+
+    def test_git_environment_drops_traces_that_would_print_credentials(self):
+        traces = {
+            "GIT_TRACE": "1",
+            "GIT_TRACE_CURL": "1",
+            "GIT_TRACE_REDACT": "0",
+            "GIT_CURL_VERBOSE": "1",
+        }
+        with patch.dict(os.environ, traces):
+            environment = proposal.clean_environment()
+        self.assertFalse(set(traces) & set(environment))
 
 
 class FixtureIsolationTests(unittest.TestCase):
@@ -617,10 +672,21 @@ class ProposalTests(unittest.TestCase):
         with patch.dict(os.environ, {"FIXTURE_SSH_FAIL": "1"}):
             code, output, error = self.run_main("publish")
         self.assertEqual(code, 1)
-        self.assertNotIn("fixture-ssh-key", output + error)
+        self.assertNotIn("fixture-ssh-private-key", output + error)
         record = self.parent / "ssh-record.json"
         self.assertTrue(record.exists())
         self.assertTrue(all(not Path(path).exists() for path in json.loads(record.read_text())))
+        self.assertFalse(self.fixture.api.writes)
+
+    def test_push_refused_by_github_names_the_git_command_and_its_stderr(self):
+        # #1466: an unregistered deploy key failed every run as a bare "git failed (exit 128)".
+        self.prepare()
+        with patch.dict(os.environ, {"FIXTURE_SSH_UNKNOWN_KEY": "1"}):
+            code, _, error = self.run_main("publish")
+        self.assertEqual(code, 1)
+        self.assertIn("git push --no-follow-tags git@github.com:Androlax2/agent-cockpit.git", error)
+        self.assertIn("(exit 128)", error)
+        self.assertIn("git@github.com: Permission denied (publickey).", error)
         self.assertFalse(self.fixture.api.writes)
 
     def test_git_url_rewrites_are_refused_before_ssh_authentication(self):
