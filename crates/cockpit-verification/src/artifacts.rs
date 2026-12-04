@@ -2,7 +2,7 @@
 //! I/O here besides the database; no program runs.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind, Read};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
@@ -157,7 +157,15 @@ fn open_segment(parent: &OwnedFd, name: &str) -> Result<Option<(OwnedFd, FileTyp
 
 fn sha256_of(mut file: File) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
+    let mut buffer = [0; 8 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(hasher
         .finalize()
         .iter()

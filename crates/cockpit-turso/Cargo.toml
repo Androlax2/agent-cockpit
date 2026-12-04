@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 # Report 04: SQLite-compatible mode only. The default features add FTS and mimalloc; neither is
 # part of that mode.
-turso = { version = "=0.8.3", default-features = false }
+turso = { version = "=0.8.4", default-features = false }
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]

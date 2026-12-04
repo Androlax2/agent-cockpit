@@ -258,7 +258,15 @@ pub fn file_sha256(path: &Path) -> std::io::Result<Option<String>> {
         return Ok(None);
     };
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
+    let mut buffer = [0; 8 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(Some(hex(&hasher.finalize())))
 }
 

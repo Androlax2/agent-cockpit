@@ -1,7 +1,7 @@
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no maintained version; pulled by turso_core 0.8.3 and cockpit-cli. Removal tracked in #1421." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no maintained version; pulled by turso_core 0.8.4 and cockpit-cli. Removal tracked in #1421." },
 ]
 
 [licenses]

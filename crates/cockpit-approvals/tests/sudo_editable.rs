@@ -9,6 +9,10 @@ use cockpit_approvals::{
     digest_as_read, file_now, pinned_files, root_runs,
 };
 
+/// FIPS 180-2's long vector, one million `a`: many reads of the stream, a digest known
+/// apart from this code.
+const MILLION_A_SHA256: &str = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+
 /// A session folder the session writes, holding scripts, and a system folder it does not,
 /// holding the programs the command finds on its `PATH`.
 struct Host {
@@ -364,6 +368,18 @@ fn the_owner_reads_a_file_s_first_lines_and_how_many_follow() {
     assert_eq!(now.sha256, cockpit_approvals::file_sha256(&long).unwrap());
     assert_eq!(file_now(&binary).unwrap().head, None);
     assert_eq!(file_now(&host.session.join("absent")).unwrap().sha256, None);
+}
+
+#[test]
+fn a_large_file_s_hash_is_the_sha_256_of_all_of_it() {
+    let host = Host::new();
+    let large = host.session.join("large.sh");
+    std::fs::write(&large, "a".repeat(1_000_000)).unwrap();
+
+    assert_eq!(
+        cockpit_approvals::file_sha256(&large).unwrap().as_deref(),
+        Some(MILLION_A_SHA256)
+    );
 }
 
 #[test]
