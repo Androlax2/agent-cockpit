@@ -39,7 +39,8 @@ class Refusal(Exception):
     pass
 
 
-def run(args, cwd, *, env=None, input_text=None, ok=(0,)):
+def run(args, cwd, *, env=None, input_text=None, ok=(0,), shown_command=None):
+    """Run `args`; on failure, name `shown_command` with its redacted stderr, if given."""
     result = subprocess.run(
         args,
         cwd=cwd,
@@ -51,19 +52,36 @@ def run(args, cwd, *, env=None, input_text=None, ok=(0,)):
         check=False,
     )
     if result.returncode not in ok:
-        # API payloads, credential-helper diagnostics and debug logs need not reach logs.
-        raise Refusal(
-            f"{args[0]} failed (exit {result.returncode}); inspect the operation before retrying"
-        )
+        if shown_command is None:
+            # API payloads and gh debug logs need not reach logs.
+            raise Refusal(
+                f"{args[0]} failed (exit {result.returncode}); inspect the operation before retrying"
+            )
+        stderr = redact_secrets(result.stderr.strip()) or "(empty)"
+        raise Refusal(f"{shown_command} failed (exit {result.returncode}); stderr: {stderr}")
     return result.stdout.strip()
 
 
+def redact_secrets(text):
+    # A transport or helper that echoes a credential must not put it in the workflow log.
+    for name in ("PROPOSAL_GIT_SSH_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+        for line in os.environ.get(name, "").splitlines():
+            if line.strip():
+                text = text.replace(line.strip(), "[redacted]")
+    return text
+
+
 def git(*args, cwd, env=None, ok=(0,)):
+    # #1466: a bare "git failed (exit 128)" hid which operation GitHub refused, and why.
+    operation = list(args)
+    while operation[:1] == ["-c"]:
+        operation = operation[2:]
     return run(
         ["git", "-c", "core.hooksPath=/dev/null", *args],
         cwd,
         env=generation_environment() if env is None else env,
         ok=ok,
+        shown_command=shlex.join(["git", *operation]),
     )
 
 

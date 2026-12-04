@@ -130,6 +130,9 @@ def ssh_fixture_environment(fixture, parent):
         "if os.environ.get('FIXTURE_SSH_FAIL') == '1':\n"
         "    print('fixture-ssh-key', file=sys.stderr)\n"
         "    sys.exit(1)\n"
+        "if os.environ.get('FIXTURE_SSH_UNKNOWN_KEY') == '1':\n"
+        "    print('git@github.com: Permission denied (publickey).', file=sys.stderr)\n"
+        "    sys.exit(255)\n"
         "os.execvp('git-receive-pack', ['git-receive-pack', os.environ['FIXTURE_GIT_REMOTE']])\n"
     )
     executable.chmod(0o700)
@@ -621,6 +624,17 @@ class ProposalTests(unittest.TestCase):
         record = self.parent / "ssh-record.json"
         self.assertTrue(record.exists())
         self.assertTrue(all(not Path(path).exists() for path in json.loads(record.read_text())))
+        self.assertFalse(self.fixture.api.writes)
+
+    def test_push_refused_by_github_names_the_git_command_and_its_stderr(self):
+        # #1466: an unregistered deploy key failed every run as a bare "git failed (exit 128)".
+        self.prepare()
+        with patch.dict(os.environ, {"FIXTURE_SSH_UNKNOWN_KEY": "1"}):
+            code, _, error = self.run_main("publish")
+        self.assertEqual(code, 1)
+        self.assertIn("git push --no-follow-tags git@github.com:Androlax2/agent-cockpit.git", error)
+        self.assertIn("(exit 128)", error)
+        self.assertIn("git@github.com: Permission denied (publickey).", error)
         self.assertFalse(self.fixture.api.writes)
 
     def test_git_url_rewrites_are_refused_before_ssh_authentication(self):
