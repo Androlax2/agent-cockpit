@@ -288,6 +288,21 @@ async fn an_artifact_named_twice_or_outside_the_checkout_is_refused() {
     );
 }
 
+/// FIPS 180-2's long vector, one million `a`: many reads of the stream, a digest known
+/// apart from this code.
+#[tokio::test]
+async fn a_large_artifact_s_fingerprint_is_the_sha_256_of_all_of_it() {
+    let fixture = Fixture::new().await;
+    fixture.write_file("large.bin", &"a".repeat(1_000_000));
+
+    let artifacts = cockpit_verification::fingerprint(&fixture.checkout(), &["large.bin"]).unwrap();
+
+    assert_eq!(
+        artifacts[0].digest,
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
 #[tokio::test]
 async fn fingerprinting_refuses_what_is_not_a_file_in_the_checkout() {
     let fixture = Fixture::new().await;
