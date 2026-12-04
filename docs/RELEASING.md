@@ -133,7 +133,7 @@ pinned GitHub host key, strict checking, no agent forwarding and temporary-file 
 
 The verified proposal App is `5582369`, slug `agent-cockpit-proposal`, bot
 `agent-cockpit-proposal[bot]`, numeric bot ID `351595931`. Its Git-only deploy key is
-`168493357`; it has no ruleset bypass and no release REST credential. Bootstrap and
+`172101346`; it has no ruleset bypass and no release REST credential. Bootstrap and
 scope verification use [tools/setup_proposal_app.py](../tools/setup_proposal_app.py)
 and separate private state `~/.local/state/cockpit-proposal-app`, never the Release
 App's recovery record. Proposal registration, verification and environment-only

@@ -162,7 +162,7 @@ Metadata only; no value is ever recorded.
 | --- | --- | --- |
 | Release App `agent-cockpit-release`, App ID `5573576` | Contents write, pull requests write; this repository only. Key: `release` environment secret, updated 2026-11-03T00:22:07Z; recovery state on Theo's host | App keys do not expire; rotate by adding a key in the App settings, replacing the secret, then deleting the old key. No rotation date set |
 | Proposal App `agent-cockpit-proposal`, App ID `5582369`, installation `177891581` | Contents read, pull requests write, metadata read; this repository only. Key: `release-proposal` secret | Same as above; recovery state `~/.local/state/cockpit-proposal-app` |
-| Deploy key `168493357` (`release-proposal Git-only push`) | Write; no ruleset bypass, so it cannot touch `main` or `v*` tags. Private half: `release-proposal` secret `PROPOSAL_GIT_SSH_KEY` | Does not expire; rotate by adding a new key, replacing the secret, deleting the old one |
+| Deploy key `172101346` (`release-proposal Git-only push`) | Write; no ruleset bypass, so it cannot touch `main` or `v*` tags. Private half: `release-proposal` secret `PROPOSAL_GIT_SSH_KEY` | Does not expire; rotate by adding a new key, replacing the secret, deleting the old one |
 | App installation tokens | Minted per job from the keys above | One hour |
 | `GITHUB_TOKEN` | Per job; `contents: read` by default, writes only where a job declares them | End of the job |
 | OIDC tokens | Release attestations and Scorecard publication (`id-token: write`) | Minutes; no stored key |
