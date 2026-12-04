@@ -33,6 +33,7 @@ SHA = r"[0-9a-f]{40}"
 MARKER = re.compile(rf"<!-- cockpit-release-proposal v1 base=({SHA}) head=({SHA}) -->")
 VERSION = r"0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha|beta)\.[1-9][0-9]*)?"
 ROOT = Path(__file__).resolve().parents[1]
+COMMAND_TIMEOUT_SECONDS = 300
 
 
 class Refusal(Exception):
@@ -41,34 +42,47 @@ class Refusal(Exception):
 
 def run(args, cwd, *, env=None, input_text=None, ok=(0,), shown_command=None):
     """Run `args`; on failure, name `shown_command` with its redacted stderr, if given."""
-    result = subprocess.run(
-        args,
-        cwd=cwd,
-        env=env,
-        input=input_text,
-        text=True,
-        capture_output=True,
-        timeout=300,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            args,
+            cwd=cwd,
+            env=env,
+            input=input_text,
+            text=True,
+            capture_output=True,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refusal(
+            f"{shown_command or args[0]} timed out after {COMMAND_TIMEOUT_SECONDS}s"
+        ) from None
     if result.returncode not in ok:
         if shown_command is None:
             # API payloads and gh debug logs need not reach logs.
             raise Refusal(
                 f"{args[0]} failed (exit {result.returncode}); inspect the operation before retrying"
             )
-        stderr = redact_secrets(result.stderr.strip()) or "(empty)"
-        raise Refusal(f"{shown_command} failed (exit {result.returncode}); stderr: {stderr}")
+        raise Refusal(
+            f"{shown_command} failed (exit {result.returncode}); stderr:\n"
+            + log_safe(redact_secrets(result.stderr.strip()) or "(empty)")
+        )
     return result.stdout.strip()
 
 
 def redact_secrets(text):
     # A transport or helper that echoes a credential must not put it in the workflow log.
+    # Short lines, such as a key's final base64 padding, would blank unrelated diagnostic text.
     for name in ("PROPOSAL_GIT_SSH_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
         for line in os.environ.get(name, "").splitlines():
-            if line.strip():
+            if len(line.strip()) >= 16:
                 text = text.replace(line.strip(), "[redacted]")
     return text
+
+
+def log_safe(text):
+    # The Actions runner executes a log line that starts with "::" as a workflow command.
+    return "\n".join("| " + line for line in text.splitlines())
 
 
 def git(*args, cwd, env=None, ok=(0,)):
@@ -86,7 +100,12 @@ def git(*args, cwd, env=None, ok=(0,)):
 
 
 def clean_environment():
-    env = dict(os.environ)
+    # Git traces print request headers, App token included, in forms redaction cannot match.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("GIT_TRACE") and name != "GIT_CURL_VERBOSE"
+    }
     env.pop("GH_DEBUG", None)
     env.pop("PROPOSAL_GIT_SSH_KEY", None)
     env.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
