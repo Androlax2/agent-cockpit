@@ -17,6 +17,15 @@ fn fake_claude(dir: &std::path::Path, flags: &[&str], without: &[&str]) -> std::
         .chain(hooks::HOOK_EVENTS)
         .filter(|name| !without.contains(name))
         .collect();
+    fake_claude_holding(dir, flags, &names.join(" "))
+}
+
+/// A `claude` whose `--help` documents `flags` and whose file ends with `names_text`.
+fn fake_claude_holding(
+    dir: &std::path::Path,
+    flags: &[&str],
+    names_text: &str,
+) -> std::path::PathBuf {
     let help: String = flags
         .iter()
         .map(|flag| format!("  {flag} <value>  x\n"))
@@ -24,10 +33,7 @@ fn fake_claude(dir: &std::path::Path, flags: &[&str], without: &[&str]) -> std::
     common::script(
         dir,
         "claude",
-        &format!(
-            "cat <<'HELP'\nUsage: claude [options]\n{help}HELP\n# {}",
-            names.join(" ")
-        ),
+        &format!("cat <<'HELP'\nUsage: claude [options]\n{help}HELP\n# {names_text}"),
     )
 }
 
@@ -200,6 +206,34 @@ fn a_launch_environment_name_the_program_lost_is_named() {
             .next()
             .is_none()
     );
+}
+
+#[test]
+fn launch_environment_names_packed_with_no_separator_leave_effort_and_model_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let packed: String = LAUNCH_ENVIRONMENT
+        .iter()
+        .flat_map(|(name, _)| [*name, "CLAUDE_CODE_SDK_READS_STARTUP_MARKS"])
+        .collect();
+    let program = fake_claude_holding(
+        dir.path(),
+        &LAUNCH_FLAGS,
+        &format!("_SCROLL_SPEED{packed} {}", hooks::HOOK_EVENTS.join(" ")),
+    );
+
+    let found = probe(&program, NEW_VERSION).unwrap();
+
+    assert!(found.is_clean(), "{}", found.summary());
+    let capabilities = adapter(program, NEW_VERSION, found).capabilities();
+    for capability in [Capability::Effort, Capability::Model] {
+        assert_eq!(
+            capabilities.availability(capability),
+            Availability::Probed {
+                version: NEW_VERSION.to_owned()
+            },
+            "{capability:?}"
+        );
+    }
 }
 
 #[test]
