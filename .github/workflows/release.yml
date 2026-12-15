@@ -795,6 +795,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends --yes tmux
           tmux -V
+      - name: Allow unprivileged user namespaces for the masks helper tests
+        # masks_install runs under unshare -Urm, which Ubuntu's AppArmor refuses by default (#1483).
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns > /dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Configure hosted runner admission
         if: runner.environment == 'github-hosted'
         run: python3 config/bin/.local/bin/cockpit-game-guard off
