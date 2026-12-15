@@ -282,7 +282,10 @@ fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receive
 }
 
 /// The `names` the file at `path` does not contain as a word of their own (not inside a longer
-/// name such as `Stop` inside `StopFailure`), in `names` order. The file is read in chunks,
+/// name such as `Stop` inside `StopFailure`), in `names` order. A name with a namespace, such
+/// as `CLAUDE_` in `CLAUDE_CODE_DISABLE_AGENT_VIEW`, is also its own word packed between other
+/// names with no separator, as a binary may store them, when the next name starts with that
+/// same namespace. The file is read in chunks,
 /// so a harness of hundreds of megabytes costs time, not memory; the read ends as soon as every
 /// name is found. A name left in the file as dead text still counts as found.
 pub fn names_missing_from_file<'a>(
@@ -294,29 +297,59 @@ pub fn names_missing_from_file<'a>(
     };
     let mut file = std::fs::File::open(path).map_err(error)?;
     let mut missing: Vec<&str> = names.to_vec();
-    // One byte more than the longest name stays, to see what comes before a name that
-    // starts a chunk's tail.
-    let overlap = names.iter().map(|name| name.len()).max().unwrap_or(0);
+    // What stays of a chunk lets the next one see a name that starts in its tail with the byte
+    // before it and the namespace after it.
+    let overlap = names
+        .iter()
+        .map(|name| 1 + name.len() + namespace(name.as_bytes()).map_or(0, <[u8]>::len))
+        .max()
+        .unwrap_or(0);
     let mut window: Vec<u8> = Vec::with_capacity(SCAN_CHUNK_BYTES + overlap);
     let mut chunk = vec![0_u8; SCAN_CHUNK_BYTES];
+    let mut is_start = true;
     while !missing.is_empty() {
         let read = file.read(&mut chunk).map_err(error)?;
         let is_end = read == 0;
         window.extend_from_slice(&chunk[..read]);
-        missing.retain(|name| !contains_word(&window, name.as_bytes(), is_end));
+        let sides = FileSides { is_start, is_end };
+        missing.retain(|name| !contains_word(&window, name.as_bytes(), sides));
         if is_end {
             break;
         }
         let keep_from = window.len().saturating_sub(overlap);
         window.drain(..keep_from);
+        is_start = is_start && keep_from == 0;
     }
     Ok(missing)
 }
 
-/// Whether `haystack` holds `needle` with no name character on either side. The window's
-/// end is a side only at the file's end: before it, the next chunk may continue the word.
-fn contains_word(haystack: &[u8], needle: &[u8], is_file_end: bool) -> bool {
+/// Whether the scan window starts at the file's start and ends at its end.
+#[derive(Clone, Copy)]
+struct FileSides {
+    is_start: bool,
+    is_end: bool,
+}
+
+/// A name's text through its first `_`, such as `CLAUDE_` in `CLAUDE_CODE_DISABLE_AGENT_VIEW`;
+/// none for a name without one, or one that starts with it.
+fn namespace(name: &[u8]) -> Option<&[u8]> {
+    let separator = name.iter().position(|&byte| byte == b'_')?;
+    (separator > 0).then(|| &name[..=separator])
+}
+
+/// Whether `haystack` holds `needle` as a word of its own. A side is a byte that cannot be in a
+/// name, or the window's edge where it is the file's edge: elsewhere the neighbouring chunk may
+/// continue the word, and a name already seen whole is not judged again without its byte before.
+///
+/// A needle with a [`namespace`] is also its own word inside a run of names packed with no
+/// separator, as Claude Code 2.1.341 and later store their environment names (#1484): the
+/// byte before it is a letter or digit ending the previous name, and the next name starts with
+/// the needle's own namespace. A longer name around the needle carries a `_` or no namespace
+/// there, so `CLAUDE_CODE_SESSION` is still not found in `CLAUDE_CODE_SESSIONEND_HOOKS` or in
+/// `CLAUDE_CODE_SESSION_BEGAN_AS_COPY`, nor `Stop` in `StopFailure`.
+fn contains_word(haystack: &[u8], needle: &[u8], sides: FileSides) -> bool {
     let is_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let packed_namespace = namespace(needle);
     let Some((&first, rest)) = needle.split_first() else {
         return true;
     };
@@ -327,12 +360,20 @@ fn contains_word(haystack: &[u8], needle: &[u8], is_file_end: bool) -> bool {
         let end = start + needle.len();
         haystack[start] == first
             && &haystack[start + 1..end] == rest
-            && !start
-                .checked_sub(1)
-                .is_some_and(|before| is_name_byte(haystack[before]))
+            && match start.checked_sub(1).map(|before| haystack[before]) {
+                Some(before) => {
+                    !is_name_byte(before)
+                        || (packed_namespace.is_some() && before.is_ascii_alphanumeric())
+                }
+                None => sides.is_start,
+            }
             && match haystack.get(end) {
-                Some(&after) => !is_name_byte(after),
-                None => is_file_end,
+                Some(&after) => {
+                    !is_name_byte(after)
+                        || packed_namespace
+                            .is_some_and(|namespace| haystack[end..].starts_with(namespace))
+                }
+                None => sides.is_end,
             }
     })
 }
