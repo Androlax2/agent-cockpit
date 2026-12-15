@@ -250,7 +250,7 @@ fn a_name_inside_a_longer_name_is_not_found() {
 /// between them (#1484).
 const PACKED_RUN: &[u8] = b"\0_SCROLL_SPEEDCLAUDE_CODE_SDK_READS_STARTUP_MARKS\
 CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MSCLAUDE_CODE_SESSION_BEGAN_AS_COPY\
-CLAUDE_CODE_SESSION_CREATED_AT_MS\0";
+CLAUDE_CODE_SESSION_CREATED_AT_MSCLAUDE_CODE_SESSION_NAME\0";
 
 #[test]
 fn a_name_packed_between_two_names_of_its_namespace_is_found() {
@@ -297,6 +297,33 @@ fn a_name_inside_a_longer_name_of_a_packed_run_is_not_found() {
             "CLAUDE_CODE_SDK_READS_STARTUP",
         ]
     );
+}
+
+#[test]
+fn the_tail_of_a_longer_name_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binary");
+    std::fs::write(&path, PACKED_RUN).unwrap();
+
+    let missing =
+        names_missing_from_file(&path, &["T_MS", "LAUDE_CODE_SESSION_CREATED_AT_MS"]).unwrap();
+
+    assert_eq!(missing, ["T_MS", "LAUDE_CODE_SESSION_CREATED_AT_MS"]);
+}
+
+#[test]
+fn a_packed_name_followed_by_another_namespace_counts_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binary");
+    std::fs::write(
+        &path,
+        b"\0CLAUDE_CODE_DISABLE_AGENT_VIEWDISABLE_AUTOUPDATER\0",
+    )
+    .unwrap();
+
+    let missing = names_missing_from_file(&path, &["CLAUDE_CODE_DISABLE_AGENT_VIEW"]).unwrap();
+
+    assert_eq!(missing, ["CLAUDE_CODE_DISABLE_AGENT_VIEW"]);
 }
 
 #[test]

@@ -342,11 +342,14 @@ fn namespace(name: &[u8]) -> Option<&[u8]> {
 /// continue the word, and a name already seen whole is not judged again without its byte before.
 ///
 /// A needle with a [`namespace`] is also its own word inside a run of names packed with no
-/// separator, as Claude Code 2.1.341 and later store their environment names (#1484): the
-/// byte before it is a letter or digit ending the previous name, and the next name starts with
-/// the needle's own namespace. A longer name around the needle carries a `_` or no namespace
-/// there, so `CLAUDE_CODE_SESSION` is still not found in `CLAUDE_CODE_SESSIONEND_HOOKS` or in
-/// `CLAUDE_CODE_SESSION_BEGAN_AS_COPY`, nor `Stop` in `StopFailure`.
+/// separator, as Claude Code 2.1.341 and later store their environment names (#1484): the next
+/// name starts with the needle's own namespace, and the byte before the needle is a word edge
+/// or a letter or digit ending the previous name. A longer name around the needle carries a `_`
+/// or no namespace there, so `CLAUDE_CODE_SESSION` is still not found in
+/// `CLAUDE_CODE_SESSIONEND_HOOKS` or in `CLAUDE_CODE_SESSION_BEGAN_AS_COPY`, nor `Stop` in
+/// `StopFailure`. The last name of its namespace in a run, followed by a name of another
+/// namespace or by the run's end, still counts as missing: nothing tells where it ends, and a name
+/// wrongly found would offer what the harness may have lost.
 fn contains_word(haystack: &[u8], needle: &[u8], sides: FileSides) -> bool {
     let is_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let packed_namespace = namespace(needle);
@@ -358,22 +361,21 @@ fn contains_word(haystack: &[u8], needle: &[u8], sides: FileSides) -> bool {
     };
     (0..=last_start).any(|start| {
         let end = start + needle.len();
-        haystack[start] == first
-            && &haystack[start + 1..end] == rest
-            && match start.checked_sub(1).map(|before| haystack[before]) {
-                Some(before) => {
-                    !is_name_byte(before)
-                        || (packed_namespace.is_some() && before.is_ascii_alphanumeric())
-                }
-                None => sides.is_start,
+        if haystack[start] != first || &haystack[start + 1..end] != rest {
+            return false;
+        }
+        let is_packed_before_next =
+            packed_namespace.is_some_and(|namespace| haystack[end..].starts_with(namespace));
+        let is_end_edge = match haystack.get(end) {
+            Some(&after) => !is_name_byte(after) || is_packed_before_next,
+            None => sides.is_end,
+        };
+        let is_start_edge = match start.checked_sub(1).map(|before| haystack[before]) {
+            Some(before) => {
+                !is_name_byte(before) || (is_packed_before_next && before.is_ascii_alphanumeric())
             }
-            && match haystack.get(end) {
-                Some(&after) => {
-                    !is_name_byte(after)
-                        || packed_namespace
-                            .is_some_and(|namespace| haystack[end..].starts_with(namespace))
-                }
-                None => sides.is_end,
-            }
+            None => sides.is_start,
+        };
+        is_start_edge && is_end_edge
     })
 }
