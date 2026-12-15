@@ -41,6 +41,19 @@ class CiBootstrapTests(unittest.TestCase):
                 self.assertGreaterEqual(packaged_tmux[runner], (3, 6))
                 self.assertIn("apt-get install --no-install-recommends --yes tmux", steps)
 
+    def test_release_gate_lifts_the_user_namespace_restriction_as_ci_does_before_its_tests(self):
+        setting = "kernel.apparmor_restrict_unprivileged_userns"
+        lift = (
+            f"          if sysctl -n {setting} > /dev/null 2>&1; then\n"
+            f"            sudo sysctl -w {setting}=0\n"
+            "          fi\n"
+        )
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn(lift, ci_job(ci, "greenfield-test"))
+        gate = ci_job((ROOT / ".github/workflows/release.yml").read_text(), "gate")
+        self.assertIn(lift, gate, "masks_install tests need an unprivileged user namespace (#1483)")
+        self.assertLess(gate.index(lift), gate.index("        run: make greenfield-ci"))
+
     def test_hosted_runner_initializes_admission_before_quality_gate(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         commands = set()
