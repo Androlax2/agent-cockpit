@@ -45,19 +45,19 @@ Ubuntu 24.04 ships tmux 3.4: install a newer tmux first.
 1. Install the newest alpha with the install script, as your own user (not root):
 
    ```sh
-   curl -fsSL https://github.com/Androlax2/agent-cockpit/releases/download/v0.1.0-alpha.6/install.sh | sh
+   curl -fsSL https://github.com/Androlax2/agent-cockpit/releases/download/v0.1.0-alpha.9/install.sh | sh
    ```
 
    It downloads your machine's release archive and its `SHA256SUMS`, checks the archive before unpacking it into `~/.local/lib/torlek`, and links `~/.local/bin/torlek` to it.
-   It never uses sudo and leaves your Torlek settings, data and daemon alone. Run it again to upgrade; `| sh -s -- --version v0.1.0-alpha.6` installs one release.
+   It never uses sudo and leaves your Torlek settings, data and daemon alone. Run it again to upgrade; `| sh -s -- --version v0.1.0-alpha.9` installs one release.
    [Install script](docs/packaging/install-script.md) says what it checks and what it does not.
 
    To read the script before it runs, download it with the release's checksums, check it, read it, then run it:
 
    ```sh
    cd "$(mktemp -d)"
-   curl -fLO https://github.com/Androlax2/agent-cockpit/releases/download/v0.1.0-alpha.6/install.sh
-   curl -fLO https://github.com/Androlax2/agent-cockpit/releases/download/v0.1.0-alpha.6/SHA256SUMS
+   curl -fLO https://github.com/Androlax2/agent-cockpit/releases/download/v0.1.0-alpha.9/install.sh
+   curl -fLO https://github.com/Androlax2/agent-cockpit/releases/download/v0.1.0-alpha.9/SHA256SUMS
    sha256sum --check --ignore-missing SHA256SUMS
    less install.sh
    sh install.sh
