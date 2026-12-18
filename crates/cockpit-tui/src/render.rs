@@ -76,6 +76,9 @@ Bug reports
                      it in your browser (its URL or its number)
   b                  report a Torlek bug (description, optional title and steps)
 Elsewhere
+  V                  versions: installed, running TUI and daemon, sessions on an
+                     older bundle and a newer release's notes; j / k scroll, and
+                     R reopens a TUI older than the installed release
   L                  log of what the TUI did
   ?                  this help;  Esc closes it
   Copy from the session in the viewer with its copy mode: the prefix twice,
@@ -86,16 +89,50 @@ Elsewhere
   the key reaches the session. torlek doctor says whether both work.
   Detach from the manager with tmux's prefix, then d.";
 
+/// The version row (#1497), wrapped to the screen's width.
+pub(crate) fn version_rows(app: &App, width: usize) -> Vec<String> {
+    app.versions
+        .row()
+        .map_or_else(Vec::new, |row| wrapped(&row, width, "  "))
+}
+
+/// The version details' rows inside their view's borders.
+pub(crate) fn version_details(app: &App, width: usize) -> Vec<String> {
+    let width = width.saturating_sub(2);
+    app.versions
+        .details()
+        .iter()
+        .flat_map(|line| wrapped(line, width, "  "))
+        .collect()
+}
+
 pub fn draw(app: &App, frame: &mut Frame<'_>, now: Instant) {
-    let area = frame.area();
+    let screen = frame.area();
+    let rows = version_rows(app, usize::from(screen.width));
+    let [area, versions] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(u16::try_from(rows.len()).unwrap_or(u16::MAX)),
+    ])
+    .areas(screen);
+    let lines: Vec<Line<'_>> = rows.into_iter().map(Line::from).collect();
+    frame.render_widget(Paragraph::new(lines), versions);
+    draw_view(app, frame, area, now);
+}
+
+fn draw_view(app: &App, frame: &mut Frame<'_>, area: Rect, now: Instant) {
     if app.overlay().is_none() && app.is_phone_view() {
-        crate::phone::draw(app, frame, now);
+        crate::phone::draw(app, frame, area, now);
         return;
     }
     if let Some(overlay) = app.overlay() {
         let (title, text) = match overlay {
             Overlay::Help => ("Help", HELP.to_owned()),
             Overlay::Log => ("Log", app.log().collect::<Vec<_>>().join("\n")),
+            Overlay::Versions => {
+                let rows = version_details(app, usize::from(area.width));
+                let shown = &rows[app.version_scroll.min(rows.len())..];
+                ("Versions · j/k scroll · Esc closes", shown.join("\n"))
+            }
         };
         draw_text_view(frame, area, title, text);
         return;

@@ -286,7 +286,7 @@ fn read_release(entry: &Value) -> Option<ReadRelease> {
 /// Release notes are text from outside: control characters other than the newline are
 /// dropped so they cannot drive the terminal, invisible formatting characters so they cannot
 /// reorder what is shown, and the length is bounded.
-fn printable_excerpt(notes: &str) -> String {
+pub(super) fn printable_excerpt(notes: &str) -> String {
     notes
         .chars()
         .filter(|character| {

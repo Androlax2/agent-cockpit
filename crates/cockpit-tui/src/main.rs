@@ -1,17 +1,20 @@
 //! `torlek-tui`: the two panes of the manager tmux session that `torlek tui` opens.
 //!
-//! - `--column --socket PATH --profile NAME --state-dir DIR [--bell on|off]`: the TUI itself,
-//!   talking to the daemon at `PATH`, naming its profile and logging under that profile's state
-//!   directory. The daemon passes `--bell` from the owner's `tui.attention_bell` (#682); left
-//!   out, the bell rings.
+//! - `--column --socket PATH --profile NAME --state-dir DIR --torlek PATH [--bell on|off]`:
+//!   the TUI itself, talking to the daemon at the socket, naming its profile and logging under
+//!   that profile's state directory. `--torlek` is the installed `torlek`, asked which release
+//!   is installed and which newer one exists (#1497). The daemon passes `--bell` from the
+//!   owner's `tui.attention_bell` (#682); left out, the bell rings. A newer release reopened in
+//!   place (`R` in the version details) gets these same words.
 //! - `--viewer`: what the viewer pane shows until a session is opened in it.
 //!
 //! Input never waits on the daemon (report 05): keys are read on their own thread, every
 //! request runs in its own task, and answers come back to the loop as they arrive.
 
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,9 +32,10 @@ use tokio::sync::mpsc;
 const REFRESH: Duration = Duration::from_secs(5);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+const TUI_PROGRAM: &str = "torlek-tui";
 
 const USAGE: &str =
-    "usage: torlek-tui --column --socket PATH --profile NAME --state-dir DIR [--bell on|off] | --viewer | --version
+    "usage: torlek-tui --column --socket PATH --profile NAME --state-dir DIR --torlek PATH [--bell on|off] | --viewer | --version
 Start it with `torlek tui`, which opens the manager session.";
 
 fn main() -> ExitCode {
@@ -50,18 +54,21 @@ fn main() -> ExitCode {
             profile,
             "--state-dir",
             state_dir,
+            "--torlek",
+            torlek,
             bell_words @ ..,
         ] => {
             let Some(is_bell_on) = bell_choice(bell_words) else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
-            match column(
-                PathBuf::from(socket),
-                (*profile).to_owned(),
-                Path::new(state_dir),
+            let settings = Column {
+                socket: PathBuf::from(socket),
+                profile: (*profile).to_owned(),
+                torlek: PathBuf::from(torlek),
                 is_bell_on,
-            ) {
+            };
+            match column(settings, Path::new(state_dir)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(problem) => {
                     eprintln!("torlek-tui: {problem}");
@@ -98,6 +105,23 @@ enum Input {
     /// The terminal changed size: the manager may cross the phone width (#855).
     Resized,
     Answer(Box<(Sent, Result<Reply, String>)>),
+    /// What the installed `torlek update status` printed (#1497).
+    Installed(Result<String, String>),
+}
+
+/// What `torlek tui` told the column.
+struct Column {
+    socket: PathBuf,
+    profile: String,
+    /// The installed `torlek`, which an install replaces.
+    torlek: PathBuf,
+    is_bell_on: bool,
+}
+
+/// Why the TUI's loop ended without a failure.
+enum Ended {
+    /// The owner asked to run the installed release in this pane.
+    Reopen,
 }
 
 /// A command on its way to the daemon, and whether it is part of a refresh.
@@ -106,12 +130,7 @@ struct Sent {
     is_refresh: bool,
 }
 
-fn column(
-    socket: PathBuf,
-    profile: String,
-    state_dir: &Path,
-    is_bell_on: bool,
-) -> Result<(), String> {
+fn column(settings: Column, state_dir: &Path) -> Result<(), String> {
     let log_dir =
         cockpit_diagnostics::log_dir_in(state_dir, "tui").map_err(|error| error.to_string())?;
     let directives =
@@ -121,34 +140,66 @@ fn column(
             .map_err(|error| error.to_string())?;
     tracing::dispatcher::set_global_default(diagnostics.dispatch().clone())
         .map_err(|error| error.to_string())?;
-    tracing::info!(socket = %socket.display(), %profile, is_bell_on, "the TUI started");
+    tracing::info!(
+        socket = %settings.socket.display(),
+        profile = %settings.profile,
+        is_bell_on = settings.is_bell_on,
+        release = env!("CARGO_PKG_VERSION"),
+        "the TUI started"
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the runtime: {error}"))?;
     let mut terminal = ratatui::init();
-    let outcome = runtime.block_on(run(&mut terminal, socket, profile, is_bell_on));
+    let torlek = settings.torlek.clone();
+    let outcome = runtime.block_on(run(&mut terminal, settings));
     ratatui::restore();
+    let outcome = outcome.and_then(|Ended::Reopen| {
+        tracing::info!("reopening on the installed release");
+        // Flushed before this process is replaced.
+        drop(diagnostics);
+        Err(reopen(&torlek))
+    });
     if let Err(problem) = &outcome {
         tracing::error!(problem, "the TUI stopped");
     }
     outcome
 }
 
-async fn run(
-    terminal: &mut ratatui::DefaultTerminal,
-    socket: PathBuf,
-    profile: String,
-    is_bell_on: bool,
-) -> Result<(), String> {
+/// Replaces this process with the installed release's TUI, in the same pane and with the same
+/// words; returns only why it could not.
+fn reopen(torlek: &Path) -> String {
+    let installed = match torlek.canonicalize() {
+        Ok(installed) => installed.with_file_name(TUI_PROGRAM),
+        Err(error) => return format!("cannot reopen: {}: {error}", torlek.display()),
+    };
+    let error = std::process::Command::new(&installed)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    format!("cannot reopen: {}: {error}", installed.display())
+}
+
+async fn run(terminal: &mut ratatui::DefaultTerminal, settings: Column) -> Result<Ended, String> {
+    let Column {
+        socket,
+        profile,
+        torlek,
+        is_bell_on,
+    } = settings;
     let (inputs, mut received) = mpsc::channel::<Input>(256);
     let reader = inputs.clone();
     std::thread::spawn(move || read_keys(&reader));
+    let installed = inputs.clone();
+    let installed_profile = profile.clone();
+    std::thread::spawn(move || poll_installed(&torlek, &installed_profile, &installed));
     let (requests, pending) = mpsc::unbounded_channel::<Sent>();
     let (feed_events, mut feed) = mpsc::channel::<FeedEvent>(1);
     tokio::spawn(follow_feed(socket.clone(), feed_events));
     tokio::spawn(serve(socket, pending, inputs));
-    let mut app = App::for_profile(profile).with_attention_bell(is_bell_on);
+    let mut app = App::for_profile(profile)
+        .with_attention_bell(is_bell_on)
+        .with_release(env!("CARGO_PKG_VERSION"));
     // A refresh is sent only once the last one is answered, so a slow daemon gets no pile.
     let mut unanswered_refreshes = 0_usize;
     let mut refresh = tokio::time::interval(REFRESH);
@@ -185,6 +236,7 @@ async fn run(
             input = received.recv() => match input {
                 None => return Err("the key reader stopped".to_owned()),
                 Some(Input::Resized) => send(&requests, app.fit_command(), false)?,
+                Some(Input::Installed(answer)) => app.installed_answered(answer),
                 Some(Input::Key(key)) => {
                     let step = app.key(key, Instant::now());
                     record_usage(&step);
@@ -207,7 +259,47 @@ async fn run(
         if app.take_bell() {
             ring_bell();
         }
+        if app.take_reopen() {
+            return Ok(Ended::Reopen);
+        }
     }
+}
+
+/// Asks the installed `torlek` what is installed and what is newer, again at every refresh,
+/// on a thread of its own: the answer may wait 3 seconds for the release list, and neither
+/// drawing nor input waits with it (#1497).
+fn poll_installed(torlek: &Path, profile: &str, inputs: &mpsc::Sender<Input>) {
+    let mut logged_problem = None;
+    loop {
+        let answer = installed_status(torlek, profile);
+        if let Err(problem) = &answer
+            && logged_problem.as_ref() != Some(problem)
+        {
+            tracing::warn!(problem, "cannot ask the installed torlek");
+            logged_problem = Some(problem.clone());
+        }
+        if inputs.blocking_send(Input::Installed(answer)).is_err() {
+            return;
+        }
+        std::thread::sleep(REFRESH);
+    }
+}
+
+fn installed_status(torlek: &Path, profile: &str) -> Result<String, String> {
+    let output = std::process::Command::new(torlek)
+        .args(["--profile", profile, "update", "status"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {}: {error}", torlek.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`{} update status` failed ({}): {}",
+            torlek.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|_| "the update status is not UTF-8".to_owned())
 }
 
 /// The terminal bell: works over SSH and inside tmux, where `bell-action` decides what the

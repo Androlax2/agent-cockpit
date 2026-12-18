@@ -191,6 +191,8 @@ fn a_daemon_outage_is_logged_once_and_its_status_clears_when_the_daemon_answers(
     let outage = app.log().filter(|entry| entry.contains("refused")).count();
     for command in cockpit_tui::App::refresh_commands() {
         let reply = match command {
+            // Answered by the version details' own tests.
+            Command::VersionReport => continue,
             Command::ProjectList => Reply::Projects {
                 projects: Vec::new(),
             },

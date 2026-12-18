@@ -1,5 +1,7 @@
 # Torlek announces a newer release at most daily and prints the update commands, never runs them
 
+Status: partly superseded by 2026-12-18-1497-tui-versions.md: everything but `torlek tui` not announcing still holds
+
 Issue #617. Frequency and reminders decided by Theo on 2026-11-04 (Option A); the rest by the worker.
 
 - **Check at most once a day, only when an interactive command runs.** `torlek doctor` and `torlek session list` (after it succeeds), with a terminal on stdout and stderr, no `TORLEK_SESSION`, and automatic checks on. A failed or offline attempt counts as the day's attempt, so a down or rate-limiting source is asked once a day, within a 3 second `curl --max-time`, never in the daemon's start path. The answer is cached in `update.json` in the profile's state directory. A notice is printed at most once a day on stderr, so piped and machine-readable output stays clean.

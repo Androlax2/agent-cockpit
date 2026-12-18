@@ -6,7 +6,7 @@
 
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cockpit_protocol::{Command, Reply};
@@ -58,6 +58,7 @@ fn manager_open() -> Result<Command, ExitCode> {
         .value;
     let dir = std::env::current_dir()
         .map_err(|error| fail(&format!("cannot read the working directory: {error}")))?;
+    let installed = installed_torlek(&home).map_err(|problem| fail(&problem))?;
     Ok(Command::ManagerOpen {
         dir: utf8(&dir)?,
         column: vec![
@@ -69,6 +70,8 @@ fn manager_open() -> Result<Command, ExitCode> {
             environment.profile.value.name().to_owned(),
             "--state-dir".to_owned(),
             utf8(&state_dir)?,
+            "--torlek".to_owned(),
+            utf8(&installed)?,
         ],
         viewer: vec![tui, "--viewer".to_owned()],
         image_paste: vec![
@@ -79,6 +82,20 @@ fn manager_open() -> Result<Command, ExitCode> {
             "paste-image".to_owned(),
         ],
     })
+}
+
+/// The `torlek` the column asks about the installed release (#1497): the README layout's
+/// link when it reaches this program, so an install that repoints it is followed; otherwise
+/// this program's path, which a package replaces in place.
+fn installed_torlek(home: &Path) -> Result<PathBuf, String> {
+    let program = crate::profile::this_program()?;
+    let link = home.join(".local/bin/torlek");
+    let is_linked_here = link
+        .canonicalize()
+        .ok()
+        .zip(program.canonicalize().ok())
+        .is_some_and(|(linked, running)| linked == running);
+    Ok(if is_linked_here { link } else { program })
 }
 
 fn utf8(path: &Path) -> Result<String, ExitCode> {

@@ -149,7 +149,7 @@ const USAGE: &str = "usage: torlek [--profile NAME] VERB ...
        torlek notify [--version]
        torlek notify away on|off
        torlek version [--all]
-       torlek update [check | later | skip | checks on|off]
+       torlek update [status | check | later | skip | checks on|off]
        torlek daemon install
        torlek todo add TITLE [--project P] [--notes TEXT] [--kind KIND] [--priority 1-6] [--after ID]...
        torlek todo propose TITLE --why TEXT [--project P] [--notes TEXT] [--kind KIND]

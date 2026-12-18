@@ -588,3 +588,186 @@ fn unknown_update_arguments_are_usage_errors() {
         );
     }
 }
+
+/// `torlek update status`, what the TUI reads (#1497), as the JSON it printed.
+fn status(setup: &Setup) -> Value {
+    let output = setup.torlek(&["update", "status"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    serde_json::from_str(&stdout(&output)).expect("status prints JSON")
+}
+
+#[test]
+fn status_names_the_installed_release_and_the_newer_one_with_a_link_built_from_the_tag() {
+    let setup = Setup::archive_install();
+    let mut published = release(
+        "0.1.0-alpha.4",
+        &[PLATFORM],
+        "Fixes the pane.\u{1b}[2J\u{202e}",
+    );
+    published["html_url"] = json!("https://evil.example/release");
+    setup.publish(&json!([published]));
+
+    let status = status(&setup);
+
+    assert_eq!(status["installed"], INSTALLED);
+    assert_eq!(
+        status["offer"],
+        json!({
+            "version": "0.1.0-alpha.4",
+            "url": "https://github.com/Androlax2/agent-cockpit/releases/tag/v0.1.0-alpha.4",
+            "notes": "Fixes the pane.[2J",
+        })
+    );
+    assert_eq!(status["route"], Value::Null);
+    assert_eq!(status["problem"], Value::Null);
+    setup.assert_nothing_was_installed();
+}
+
+#[test]
+fn status_cleans_notes_again_when_the_cache_was_written_by_something_else() {
+    let setup = Setup::archive_install();
+    setup.write_state(&json!({
+        "latest": {"version": "0.1.0-alpha.4", "notes": "a\u{1b}]0;title\u{7}b\u{200b}"},
+        "last_attempt_at": now() - 100,
+    }));
+
+    assert_eq!(status(&setup)["offer"]["notes"], "a]0;titleb");
+}
+
+#[test]
+fn status_asks_the_release_list_at_most_once_a_day() {
+    let setup = Setup::archive_install();
+    newer_alpha_published(&setup);
+
+    let first = status(&setup);
+    let second = status(&setup);
+
+    assert_eq!(first["offer"]["version"], "0.1.0-alpha.4");
+    assert_eq!(second["offer"]["version"], "0.1.0-alpha.4");
+    assert_eq!(setup.runs("curl").len(), 1);
+}
+
+#[test]
+fn status_still_names_a_release_the_command_line_announced_today() {
+    let setup = Setup::archive_install();
+    let mut state = cached_offer_state("0.1.0-alpha.4");
+    state["last_notified_at"] = json!(now() - 100);
+    setup.write_state(&state);
+
+    assert_eq!(status(&setup)["offer"]["version"], "0.1.0-alpha.4");
+}
+
+#[test]
+fn status_offers_nothing_postponed_skipped_or_with_checks_off() {
+    let choices = [
+        ("postponed_until", json!(now() + DAY)),
+        ("skipped_version", json!("0.1.0-alpha.4")),
+        ("automatic_checks", json!(false)),
+    ];
+    for (choice, value) in choices {
+        let setup = Setup::archive_install();
+        newer_alpha_published(&setup);
+        let mut state = cached_offer_state("0.1.0-alpha.4");
+        state[choice] = value;
+        setup.write_state(&state);
+
+        assert_eq!(status(&setup)["offer"], Value::Null, "{choice}");
+        assert!(setup.runs("curl").is_empty(), "{choice}");
+    }
+}
+
+#[test]
+fn status_offline_offers_nothing_and_reports_no_problem() {
+    let setup = Setup::archive_install();
+    setup.offline();
+
+    let status = status(&setup);
+
+    assert_eq!(status["offer"], Value::Null);
+    assert_eq!(status["problem"], Value::Null);
+}
+
+#[test]
+fn status_tells_another_installation_to_update_the_way_it_was_installed() {
+    let setup = Setup::installed_at("opt", "distribution-package", true);
+    newer_alpha_published(&setup);
+
+    let status = status(&setup);
+
+    assert_eq!(status["offer"]["version"], "0.1.0-alpha.4");
+    let route = status["route"].as_str().unwrap();
+    assert!(
+        route.contains("update it the way you installed it"),
+        "{route}"
+    );
+}
+
+#[test]
+fn status_of_a_build_outside_a_bundle_names_its_version_and_checks_nothing() {
+    let setup = Setup::installed_at("lib", "checkout", false);
+    newer_alpha_published(&setup);
+
+    let status = status(&setup);
+
+    assert_eq!(status["installed"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["offer"], Value::Null);
+    let route = status["route"].as_str().unwrap();
+    assert!(
+        route.contains("update it the way you installed it"),
+        "{route}"
+    );
+    assert!(setup.runs("curl").is_empty());
+}
+
+#[test]
+fn status_in_an_agent_session_neither_checks_nor_offers() {
+    let setup = Setup::archive_install();
+    newer_alpha_published(&setup);
+
+    let output = setup
+        .command(&setup.prefix.join("bin/torlek"))
+        .args(["update", "status"])
+        .env("TORLEK_SESSION", "s0123456789ab")
+        .output()
+        .unwrap();
+
+    let status: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(status["offer"], Value::Null);
+    assert!(setup.runs("curl").is_empty());
+}
+
+#[test]
+fn status_with_an_unreadable_state_file_says_why() {
+    let setup = Setup::archive_install();
+    newer_alpha_published(&setup);
+    setup.write_state(&json!("not an object"));
+
+    let status = status(&setup);
+
+    assert_eq!(status["installed"], INSTALLED);
+    assert_eq!(status["offer"], Value::Null);
+    let problem = status["problem"].as_str().unwrap();
+    assert!(problem.contains("update.json"), "{problem}");
+}
+
+#[test]
+fn a_choice_made_while_a_check_waits_for_the_network_is_kept() {
+    let setup = Setup::archive_install();
+    newer_alpha_published(&setup);
+    // The release list answers only after the owner turned checks off.
+    let fixture = setup.home.path().join("releases.json");
+    setup.stand_in(
+        "curl",
+        &format!(
+            "echo '{{\"automatic_checks\": false}}' >'{}'; cat '{}'",
+            setup.state_path().display(),
+            fixture.display()
+        ),
+    );
+
+    let status = status(&setup);
+
+    assert_eq!(status["offer"], Value::Null);
+    assert_eq!(setup.state()["automatic_checks"], false);
+}

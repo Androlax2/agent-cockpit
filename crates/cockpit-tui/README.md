@@ -8,7 +8,7 @@ open, next needing you, new session (`N`), restart, exit, the approval pane,
 the task view (`T`, #44), the workflow view (`F`, #330), a plain row per provider account
 read above the status line with each window's used share and queue pace (#412; the designed
 view is Beta 3's), bug report drafts (one needs-you card, the `B` list and the `b`
-form, #471; review and send stay in `torlek bug-report`, and `B` records the issue of a draft a send opened, #847), the log view and help. Effort, billing, compact and Remote Control are CLI verbs and provider
+form, #471; review and send stay in `torlek bug-report`, and `B` records the issue of a draft a send opened, #847), the version row and details (`V`, #1497), the log view and help. Effort, billing, compact and Remote Control are CLI verbs and provider
 capabilities only; no key reaches them here.
 
 ## Dependency edges
@@ -25,7 +25,7 @@ capabilities only; no key reaches them here.
 
 `torlek tui` asks the daemon for the manager tmux session (`manager-open`) on the private
 server and attaches the terminal to it. Its left pane runs `torlek-tui --column --socket
-PATH`, the pane beside it `torlek-tui --viewer` until Enter shows a session there
+PATH … --torlek PATH`, the pane beside it `torlek-tui --viewer` until Enter shows a session there
 (`session-show`, a nested attach the daemon makes, waking an asleep session). Closing or
 detaching the terminal leaves everything running.
 
@@ -45,6 +45,20 @@ detaching the terminal leaves everything running.
 - **Usage.** Every key counts as one named command (`open`, `restart`, `approval-approve`,
   `unbound`…) in `$XDG_STATE_HOME/torlek/logs/tui/cockpit.log`: the name only, never what
   was typed, so M6 prunes on data.
+
+## Versions (#1497)
+
+The last row of every screen names the installed release, and, when they differ, the running
+TUI's and the daemon's, with the sessions on an older bundle counted. A newer release is
+marked there and `V` opens its notes.
+
+- The installed release and the newer one come from `torlek update status`, run with the
+  `--torlek` program on a thread of its own at start and every 5 s; the update rules are that
+  command's ([decision](../../docs/decisions/2026-12-18-1497-tui-versions.md)).
+- The daemon's release and each session's bundle come from `version-report`, with every
+  refresh; a daemon that does not know it names its release through `instruction-catalog`.
+- `R` in the details runs the installed `torlek-tui` in this pane, offered only when this one
+  is another release.
 
 ## Attention bell (#682)
 
@@ -159,6 +173,9 @@ and when a session opens or closes; the daemon answers whether the window is a p
 - `tests/quota.rs` (#412): the accounts' rows above the status line, each window's state
   and queue pace, an account never read, a row cut to the terminal's width.
 - `tests/coordination.rs`: the card's coordinator grants and inbound message line (#410).
+- `tests/versions.rs` (#1497): the version row and details for equal and differing releases,
+  older sessions and a newer release; `tests/e2e/versions.rs` drives them from an installed
+  bundle with a stand-in `curl`, an install under an open TUI included.
 - `tests/e2e/` (#300): the TUI end to end, the way Playwright drives a browser. A real
   daemon on a scratch home under `/tmp`, `torlek tui` attached in a pane of a test-owned
   tmux server (the owner's terminal), a fake `claude` that reports through the agent channel
