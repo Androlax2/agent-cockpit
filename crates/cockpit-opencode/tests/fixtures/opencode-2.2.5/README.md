@@ -30,6 +30,9 @@ Torlek does. It fails unless all of this holds:
   killing the launcher stops the server; an unknown conversation is refused.
 - Nothing starts OpenCode's shared background service.
 
+`tests/sign_in_conformance.rs` passes on 2.2.5 too: signed out in an empty home, signed in with a
+placeholder key in the environment.
+
 Not covered: a signed-in model, a saved credential's `auth list` answer (its shape is from the
 source at tag `v2.2.5`), the conversion of OpenCode 1's conversations (fake answers in
 `tests/session.rs`), and a session inside Torlek's native sandbox.

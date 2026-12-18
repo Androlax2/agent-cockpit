@@ -1,8 +1,8 @@
 //! Installed-harness sign-in conformance: isolated homes and placeholder credentials only.
-//! Ignored unless COCKPIT_OPENCODE_PROGRAM names the exact pinned harness.
+//! Ignored unless COCKPIT_OPENCODE_PROGRAM names a pinned harness.
 mod common;
 
-use cockpit_opencode::{CONFORMANCE_VERSION, OpenCode};
+use cockpit_opencode::{CONFORMANCE_VERSION, CONFORMANCE_VERSION_TWO, OpenCode};
 use cockpit_provider_api::{Provider, SignInStatus};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,11 @@ fn sign_in_in_an_isolated_home_follows_the_harness() {
     };
     let path = wrapper("OPENCODE_DISABLE_MODELS_FETCH=true");
     let adapter = OpenCode::discover(&path, None).unwrap();
-    assert_eq!(adapter.version(), Some(CONFORMANCE_VERSION));
+    let version = adapter.version().unwrap();
+    assert!(
+        [CONFORMANCE_VERSION, CONFORMANCE_VERSION_TWO].contains(&version),
+        "{version}"
+    );
     assert!(matches!(
         adapter.sign_in().status,
         SignInStatus::NotSignedIn { .. }
