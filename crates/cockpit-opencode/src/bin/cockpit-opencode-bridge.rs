@@ -6,19 +6,27 @@
 //! It exits 1 on any failure and prints nothing on standard output; the plugin ignores both,
 //! so OpenCode never stalls on Cockpit. `cockpit-opencode-bridge --version` is the daemon's
 //! start check that the bridge runs on this machine; the plugin never passes it.
+//!
+//! `torlek-opencode-bridge session …` is what an OpenCode 2 session runs in its terminal
+//! ([`cockpit_opencode::session`]).
 
 use std::io::Read;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use cockpit_opencode::events;
+use cockpit_opencode::{events, session};
 
 /// How long one report may take before the bridge gives up on it.
 const REPORT_DEADLINE: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let outcome = match arguments.split_first() {
+        Some((word, rest)) if word == session::SESSION_COMMAND => session::run(rest),
+        _ => forward(arguments).map(|()| ExitCode::SUCCESS),
+    };
+    match outcome {
+        Ok(code) => code,
         Err(reason) => {
             eprintln!("torlek-opencode-bridge: {reason}");
             ExitCode::FAILURE
@@ -26,10 +34,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
-    let mut arguments = std::env::args_os().skip(1);
+fn forward(arguments: Vec<std::ffi::OsString>) -> Result<(), String> {
+    let mut arguments = arguments.into_iter();
     let (Some(cockpit), None) = (arguments.next(), arguments.next()) else {
-        return Err("usage: torlek-opencode-bridge <torlek program> | --version".to_owned());
+        return Err(
+            "usage: torlek-opencode-bridge <torlek program> | session … | --version".to_owned(),
+        );
     };
     if cockpit == cockpit_opencode::BRIDGE_VERSION_FLAG {
         println!("{}", cockpit_opencode::bridge_version_line());

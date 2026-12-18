@@ -72,10 +72,13 @@ def cockpit():
             result = {
                 "initialize": {
                     "protocolVersion": request.get("params", {}).get("protocolVersion"),
-                    "capabilities": {},
+                    "capabilities": {"tools": {}},
                     "serverInfo": {"name": "cockpit-fixture", "version": "0"},
                 },
-                "tools/list": {"tools": []},
+                "tools/list": {
+                    "tools": [{"name": "fixture_ping", "inputSchema": {"type": "object"}}]
+                },
+                "tools/call": {"content": [{"type": "text", "text": "pong"}]},
                 "prompts/list": {"prompts": []},
                 "resources/list": {"resources": []},
             }.get(method, {})
@@ -195,10 +198,9 @@ def wait_for(description, condition, model, deadline=20):
     raise AssertionError(f"timed out waiting for {description}")
 
 
-def capture(destination, events, reports, receipt, root):
+def capture(destination, events, reports, receipt, root, start):
     """Redact volatile fixture data, preserving native fields and relationships."""
     identifiers = {}
-    start = events[0]["properties"]["info"]["time"]["created"]
 
     def identifier(match):
         original = match[0]
@@ -215,7 +217,7 @@ def capture(destination, events, reports, receipt, root):
             if key == "slug":
                 return "fixture-session"
             value = value.replace(str(root), "/fixture").replace(str(root).lstrip("/"), "fixture")
-            return re.sub(r"\b(?:evt|ses|msg|prt|per)_[A-Za-z0-9]+", identifier, value)
+            return re.sub(r"\b(?:evt|ses|msg|prt|per|frm)_[A-Za-z0-9]+", identifier, value)
         if isinstance(value, int) and not isinstance(value, bool) and value >= start:
             return value - start + 1
         return value
@@ -227,7 +229,6 @@ def capture(destination, events, reports, receipt, root):
         (destination / f"{name}.jsonl").write_text(
             "".join(json.dumps(redact(v), separators=(",", ":")) + "\n" for v in values)
         )
-    receipt["runtime"]["serverUrl"] = "http://127.0.0.1:<launch-port>/"
     receipt["redactions"] = [
         "fixture root -> /fixture; relative root -> fixture",
         "IDs -> stable equal-length IDs preserving references; slug -> fixture-session",
@@ -524,7 +525,9 @@ def run(config):
         with Path(launch["program"]).open("rb") as binary:
             receipt["binary_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
         if destination := os.environ.get("COCKPIT_OPENCODE_CAPTURE_DIR"):
-            capture(Path(destination), captured_events, captured_reports, receipt, root)
+            receipt["runtime"]["serverUrl"] = "http://127.0.0.1:<launch-port>/"
+            start = captured_events[0]["properties"]["info"]["time"]["created"]
+            capture(Path(destination), captured_events, captured_reports, receipt, root, start)
         print(json.dumps(receipt))
     except Exception:
         print(b"".join(log).decode(errors="replace"), file=sys.stderr)

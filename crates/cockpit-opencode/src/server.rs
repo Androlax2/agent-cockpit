@@ -2,7 +2,8 @@
 //! and behind a password of its own (`OpenCode::launch`). Through it Cockpit discovers and
 //! invokes OpenCode's native commands, delivers inbox messages without typing into the
 //! terminal, picks a model variant for them, and aborts a turn. Paths and bodies follow
-//! OpenCode 1.19.5's HTTP API (`/doc` on the server).
+//! OpenCode 1.19.5's HTTP API (`/doc` on the server) and OpenCode 2.2.5's, which is under
+//! `/api`: there the paths of OpenCode 1 answer 200 with the web page.
 
 use std::fmt;
 use std::time::Duration;
@@ -10,8 +11,8 @@ use std::time::Duration;
 pub use cockpit_provider_api::{CommandResult as Invocation, NativeCommand};
 use cockpit_provider_api::{ConversationId, LaunchCommand, ProviderError};
 
-use crate::SERVER_USERNAME;
-use crate::http::{self, Method, Request};
+use crate::http::{self, Method, Request, Response};
+use crate::{Generation, SERVER_USERNAME};
 
 /// How long a request other than a command invocation may take.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -22,6 +23,7 @@ const ERROR_BODY_MAX_CHARS: usize = 200;
 /// The server a launch started: its port and password.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Server {
+    generation: Generation,
     port: u16,
     password: String,
 }
@@ -30,6 +32,7 @@ impl fmt::Debug for Server {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Server")
+            .field("generation", &self.generation)
             .field("port", &self.port)
             .finish_non_exhaustive()
     }
@@ -66,12 +69,16 @@ impl From<ProviderError> for ServerError {
 }
 
 impl Server {
-    pub fn new(port: u16, password: String) -> Server {
-        Server { port, password }
+    pub fn new(generation: Generation, port: u16, password: String) -> Server {
+        Server {
+            generation,
+            port,
+            password,
+        }
     }
 
     /// The server `launch` starts, read back from its words: its `--port` and its
-    /// `OPENCODE_SERVER_PASSWORD`. `None` for a launch that is not OpenCode's.
+    /// `OPENCODE_PASSWORD` (OpenCode 2) or `OPENCODE_SERVER_PASSWORD`. `None` for a launch that is not OpenCode's.
     pub fn from_launch(launch: &LaunchCommand) -> Option<Server> {
         let hostname = launch
             .arguments
@@ -88,44 +95,57 @@ impl Server {
             .to_str()?
             .parse()
             .ok()?;
-        let password = launch
-            .environment
-            .iter()
-            .find(|(name, _)| name == "OPENCODE_SERVER_PASSWORD")?
-            .1
-            .to_str()?
-            .to_owned();
-        let username = launch
-            .environment
-            .iter()
-            .find(|(name, _)| name == "OPENCODE_SERVER_USERNAME")?;
-        if port == 0 || password.is_empty() || username.1 != SERVER_USERNAME {
+        let variable = |name: &str| {
+            let (_, value) = launch.environment.iter().find(|(key, _)| key == name)?;
+            value.to_str()
+        };
+        let (generation, password) = match variable("OPENCODE_PASSWORD") {
+            Some(password) => (Generation::Two, password),
+            None if variable("OPENCODE_SERVER_USERNAME") == Some(SERVER_USERNAME) => {
+                (Generation::One, variable("OPENCODE_SERVER_PASSWORD")?)
+            }
+            None => return None,
+        };
+        if port == 0 || password.is_empty() {
             return None;
         }
-        Some(Server::new(port, password))
+        Some(Server::new(generation, port, password.to_owned()))
     }
 
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// The version the server reports (`GET /global/health`).
+    /// The version the server reports (`GET /global/health`, `GET /api/info`).
     pub fn health(&self) -> Result<String, ServerError> {
-        let health = self.json(Method::Get, "/global/health", None, REQUEST_DEADLINE)?;
-        let is_healthy = health.get("healthy").and_then(serde_json::Value::as_bool) == Some(true);
+        let path = match self.generation {
+            Generation::One => "/global/health",
+            Generation::Two => "/api/info",
+        };
+        let health = self.json(Method::Get, path, None, REQUEST_DEADLINE)?;
+        // OpenCode 2 answers 503 until it is ready, so any answer is a healthy one.
+        let is_healthy = self.generation == Generation::Two
+            || health.get("healthy").and_then(serde_json::Value::as_bool) == Some(true);
         match health.get("version").and_then(serde_json::Value::as_str) {
             Some(version) if is_healthy => Ok(version.to_owned()),
-            _ => Err(unexpected("/global/health", &health)),
+            _ => Err(unexpected(path, &health)),
         }
     }
 
-    /// The native commands OpenCode offers in this session's project (`GET /command`):
-    /// its built-in ones, the project's and the owner's, MCP prompts and skills.
+    /// The native commands OpenCode offers in this session's project (`GET /command`,
+    /// `GET /api/command`): its built-in ones, the project's and the owner's, MCP prompts
+    /// and, in OpenCode 1, skills. OpenCode 2 names no source.
     pub fn commands(&self) -> Result<Vec<NativeCommand>, ServerError> {
-        let listed = self.json(Method::Get, "/command", None, REQUEST_DEADLINE)?;
-        let items = listed
-            .as_array()
-            .ok_or_else(|| unexpected("/command", &listed))?;
+        let path = match self.generation {
+            Generation::One => "/command",
+            Generation::Two => "/api/command",
+        };
+        let listed = self.json(Method::Get, path, None, REQUEST_DEADLINE)?;
+        let items = match self.generation {
+            Generation::One => listed.as_array(),
+            Generation::Two => listed.get("data").and_then(serde_json::Value::as_array),
+        }
+        .ok_or_else(|| unexpected(path, &listed))?;
         items
             .iter()
             .map(|item| {
@@ -135,7 +155,7 @@ impl Server {
                         .map(str::to_owned)
                 };
                 Ok(NativeCommand {
-                    name: text("name").ok_or_else(|| unexpected("/command", item))?,
+                    name: text("name").ok_or_else(|| unexpected(path, item))?,
                     description: text("description"),
                     source: text("source"),
                 })
@@ -144,8 +164,9 @@ impl Server {
     }
 
     /// Runs the native command `command` with `arguments` in `session`, at `variant` when
-    /// given (`POST /session/<id>/command`). OpenCode answers once the command's turn ends,
-    /// so this blocks up to `deadline`; running it is not proof of what it did.
+    /// given (`POST /session/<id>/command`). OpenCode 1 answers once the command's turn ends,
+    /// so this blocks up to `deadline`; OpenCode 2 accepts the command at once and names no
+    /// message. Running it is not proof of what it did.
     pub fn invoke_command(
         &self,
         session: &ConversationId,
@@ -159,9 +180,23 @@ impl Server {
                 reason: format!("{command:?} is not a command name"),
             });
         }
+        let session = session_id(session)?;
+        if self.generation == Generation::Two {
+            refuse_variant(variant)?;
+            let body = serde_json::json!({ "name": command, "text": arguments });
+            self.call(
+                Method::Post,
+                &format!("/api/session/{session}/command"),
+                Some(&body),
+                deadline,
+            )?;
+            return Ok(Invocation {
+                message: format!("OpenCode accepted /{command}"),
+            });
+        }
         let mut body = serde_json::json!({ "command": command, "arguments": arguments });
         with_variant(&mut body, variant)?;
-        let path = format!("/session/{}/command", session_id(session)?);
+        let path = format!("/session/{session}/command");
         let answer = self.json(Method::Post, &path, Some(&body), deadline)?;
         let message = answer
             .pointer("/info/id")
@@ -173,8 +208,9 @@ impl Server {
     }
 
     /// Delivers `text` to `session` as the owner's message, at `variant` when given
-    /// (`POST /session/<id>/prompt_async`). OpenCode accepts it at once and queues it
-    /// behind a turn under way; acceptance is not completion.
+    /// (`POST /session/<id>/prompt_async`, `POST /api/session/<id>/prompt`). OpenCode accepts
+    /// it at once; during a turn the agent reads it at its next step, as a message typed in
+    /// the terminal. Acceptance is not completion.
     pub fn deliver(
         &self,
         session: &ConversationId,
@@ -186,27 +222,84 @@ impl Server {
                 reason: "an empty message delivers nothing".to_owned(),
             });
         }
-        let mut body = serde_json::json!({ "parts": [{ "type": "text", "text": text }] });
-        with_variant(&mut body, variant)?;
-        let path = format!("/session/{}/prompt_async", session_id(session)?);
+        let session = session_id(session)?;
+        let (path, body) = match self.generation {
+            Generation::One => {
+                let mut body = serde_json::json!({ "parts": [{ "type": "text", "text": text }] });
+                with_variant(&mut body, variant)?;
+                (format!("/session/{session}/prompt_async"), body)
+            }
+            Generation::Two => {
+                refuse_variant(variant)?;
+                (
+                    format!("/api/session/{session}/prompt"),
+                    serde_json::json!({ "text": text, "delivery": "steer" }),
+                )
+            }
+        };
         self.call(Method::Post, &path, Some(&body), REQUEST_DEADLINE)
             .map(drop)
     }
 
-    /// Aborts the turn under way in `session` (`POST /session/<id>/abort`).
+    /// Aborts the turn under way in `session` (`POST /session/<id>/abort`,
+    /// `POST /api/session/<id>/interrupt`). OpenCode 2 says when there was none.
     pub fn abort(&self, session: &ConversationId) -> Result<(), ServerError> {
-        let path = format!("/session/{}/abort", session_id(session)?);
+        let session = session_id(session)?;
+        let path = match self.generation {
+            Generation::One => format!("/session/{session}/abort"),
+            Generation::Two => format!("/api/session/{session}/interrupt"),
+        };
         let answer = self.json(Method::Post, &path, None, REQUEST_DEADLINE)?;
-        if answer == true {
-            Ok(())
-        } else {
-            Err(unexpected(&path, &answer))
+        let is_aborted = match self.generation {
+            Generation::One => &answer,
+            Generation::Two => &answer["interrupted"],
+        };
+        match is_aborted.as_bool() {
+            Some(true) => Ok(()),
+            Some(false) if self.generation == Generation::Two => Err(ServerError {
+                reason: "OpenCode has no turn under way to cancel".to_owned(),
+            }),
+            _ => Err(unexpected(&path, &answer)),
+        }
+    }
+
+    /// Where OpenCode 2 is with the conversation `session`
+    /// (`GET /api/session/<id>`). At its first start it converts OpenCode 1's conversations
+    /// in the background, and one is unknown until then.
+    pub(crate) fn conversation(
+        &self,
+        session: &ConversationId,
+    ) -> Result<ConversationState, ServerError> {
+        let session_path = format!("/api/session/{}", session_id(session)?);
+        let look_up = || {
+            let response = self.send(Method::Get, &session_path, None, REQUEST_DEADLINE)?;
+            match response.status {
+                200 => Ok(ConversationState::Ready),
+                503 => Ok(ConversationState::Pending(serde_json::Value::Null)),
+                404 => Ok(ConversationState::Unknown),
+                _ => Err(self.refusal(&session_path, &response)),
+            }
+        };
+        let state = look_up()?;
+        if state != ConversationState::Unknown {
+            return Ok(state);
+        }
+        let path = "/api/experimental/migration/v1";
+        let migration = self.json(Method::Get, path, None, REQUEST_DEADLINE)?;
+        match migration.get("status").and_then(serde_json::Value::as_str) {
+            Some("required" | "running") => Ok(ConversationState::Pending(migration)),
+            // It may have been converted since the first look.
+            Some("completed") => look_up(),
+            _ => Err(unexpected(path, &migration)),
         }
     }
 
     /// The variants (provider-specific reasoning efforts) of `provider`'s `model`, sorted
-    /// (`GET /config/providers`); none when the model has none.
+    /// (`GET /config/providers`); none when the model has none. OpenCode 1 only.
     pub fn variants(&self, provider: &str, model: &str) -> Result<Vec<String>, ServerError> {
+        if self.generation == Generation::Two {
+            return Err(variant_refusal());
+        }
         let path = "/config/providers";
         let catalog = self.json(Method::Get, path, None, REQUEST_DEADLINE)?;
         let providers = catalog
@@ -250,13 +343,28 @@ impl Server {
         body: Option<&serde_json::Value>,
         deadline: Duration,
     ) -> Result<String, ServerError> {
+        let response = self.send(method, path, body, deadline)?;
+        if (200..=299).contains(&response.status) {
+            Ok(response.body)
+        } else {
+            Err(self.refusal(path, &response))
+        }
+    }
+
+    fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        deadline: Duration,
+    ) -> Result<Response, ServerError> {
         let body = body.map(serde_json::Value::to_string);
         let request = Request {
             method,
             path,
             body: body.as_deref(),
         };
-        let response = http::send(
+        http::send(
             self.port,
             SERVER_USERNAME,
             &self.password,
@@ -265,26 +373,46 @@ impl Server {
         )
         .map_err(|reason| ServerError {
             reason: format!("OpenCode's server on port {}: {reason}", self.port),
-        })?;
-        match response.status {
-            200..=299 => Ok(response.body),
-            401 => Err(ServerError {
-                reason: format!(
-                    "OpenCode's server on port {} refused the session's password",
-                    self.port
-                ),
-            }),
-            status => Err(ServerError {
-                reason: format!(
-                    "OpenCode answered {path} with {status}: {}",
-                    response
-                        .body
-                        .chars()
-                        .take(ERROR_BODY_MAX_CHARS)
-                        .collect::<String>()
-                ),
-            }),
-        }
+        })
+    }
+
+    fn refusal(&self, path: &str, response: &Response) -> ServerError {
+        let reason = match response.status {
+            401 => format!(
+                "OpenCode's server on port {} refused the session's password",
+                self.port
+            ),
+            status => format!(
+                "OpenCode answered {path} with {status}: {}",
+                response
+                    .body
+                    .chars()
+                    .take(ERROR_BODY_MAX_CHARS)
+                    .collect::<String>()
+            ),
+        };
+        ServerError { reason }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConversationState {
+    Ready,
+    /// The server is starting or still converting OpenCode 1's conversations: its own words
+    /// on how far it is.
+    Pending(serde_json::Value),
+    Unknown,
+}
+
+/// OpenCode 2 keeps the variant with the session's model, so a message cannot carry one.
+fn refuse_variant(variant: Option<&str>) -> Result<(), ServerError> {
+    variant.map_or(Ok(()), |_| Err(variant_refusal()))
+}
+
+fn variant_refusal() -> ServerError {
+    ServerError {
+        reason: "OpenCode 2 takes a variant with the session's model, not with a message"
+            .to_owned(),
     }
 }
 
@@ -314,7 +442,7 @@ fn unexpected(path: &str, value: &serde_json::Value) -> ServerError {
         .take(ERROR_BODY_MAX_CHARS)
         .collect();
     ServerError {
-        reason: format!("OpenCode's answer to {path} is not what 1.19.5 sends: {shown}"),
+        reason: format!("OpenCode's answer to {path} is not what its API sends: {shown}"),
     }
 }
 

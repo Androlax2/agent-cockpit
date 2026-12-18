@@ -177,8 +177,10 @@ fn the_bridge_answers_its_version() {
 #[test]
 fn every_captured_native_event_replays_its_recorded_bridge_report() {
     let cockpit = FakeCockpit::exiting_with(0);
-    let events = common::captured("events.jsonl");
-    let reports = common::captured("reports.jsonl");
+    let recorded =
+        |name: &str| common::captured(name) + &common::fixture_two(&format!("captured/{name}"));
+    let events = recorded("events.jsonl");
+    let reports = recorded("reports.jsonl");
     assert_eq!(events.lines().count(), reports.lines().count());
     assert!(!events.is_empty());
     for (event, report) in events.lines().zip(reports.lines()) {

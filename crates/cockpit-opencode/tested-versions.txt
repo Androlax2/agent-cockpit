@@ -2,3 +2,4 @@
 # One version per line; add one only once the conformance tests pass on it.
 1.19.5
 1.19.6
+2.2.5

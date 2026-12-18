@@ -492,9 +492,9 @@ fn opencode(
     };
     // Without its bridge the adapter loads no plugin and reports neither events nor outcomes,
     // so it offers only `resume`.
-    let bridge = write_opencode_plugin(plugin_dir).and_then(|plugin| {
+    let bridge = write_opencode_plugin(plugin_dir).and_then(|()| {
         let bridge = cockpit_opencode::Bridge {
-            plugin,
+            plugin_dir: plugin_dir.to_owned(),
             bridge_program: programs_dir.join("torlek-opencode-bridge"),
             cockpit_program: programs_dir.join("torlek"),
         };
@@ -522,16 +522,19 @@ fn opencode(
     Ok(opencode)
 }
 
-/// Writes this release's OpenCode plugin into `dir`, replacing the file in one rename so an
-/// OpenCode starting meanwhile never loads half of it; its path, or why it could not be.
-fn write_opencode_plugin(dir: &Path) -> Result<PathBuf, String> {
-    let plugin = dir.join("cockpit-opencode-plugin.js");
-    let partial = dir.join("cockpit-opencode-plugin.js.partial");
-    std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&partial, cockpit_opencode::PLUGIN_SOURCE))
-        .and_then(|()| std::fs::rename(&partial, &plugin))
-        .map_err(|error| format!("cannot write its plugin to {}: {error}", plugin.display()))?;
-    Ok(plugin)
+/// Writes this release's OpenCode plugin into `dir`, replacing each file in one rename so an
+/// OpenCode starting meanwhile never loads half of it; why it could not be.
+fn write_opencode_plugin(dir: &Path) -> Result<(), String> {
+    let written = std::fs::create_dir_all(dir).and_then(|()| {
+        cockpit_opencode::PLUGIN_FILES
+            .iter()
+            .try_for_each(|(name, source)| {
+                let partial = dir.join(format!("{name}.partial"));
+                std::fs::write(&partial, source)?;
+                std::fs::rename(&partial, dir.join(name))
+            })
+    });
+    written.map_err(|error| format!("cannot write its plugin to {}: {error}", dir.display()))
 }
 
 /// The Qwen Code adapter for the `qwen` on the daemon's `PATH`, with its system-defaults file

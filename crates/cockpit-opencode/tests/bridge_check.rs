@@ -4,7 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use cockpit_opencode::{Bridge, PLUGIN_SOURCE};
+use cockpit_opencode::{Bridge, PLUGIN_FILES};
 
 /// A bridge whose program is `bridge`, beside this release's plugin and a `cockpit` that is
 /// an executable file.
@@ -12,10 +12,11 @@ fn bridge_with(dir: &Path, bridge: PathBuf) -> Bridge {
     let cockpit = dir.join("cockpit");
     std::fs::write(&cockpit, "").unwrap();
     std::fs::set_permissions(&cockpit, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let plugin = dir.join("cockpit-opencode-plugin.js");
-    std::fs::write(&plugin, PLUGIN_SOURCE).unwrap();
+    for (name, source) in PLUGIN_FILES {
+        std::fs::write(dir.join(name), source).unwrap();
+    }
     Bridge {
-        plugin,
+        plugin_dir: dir.to_owned(),
         bridge_program: bridge,
         cockpit_program: cockpit,
     }
@@ -34,24 +35,27 @@ fn the_built_bridge_with_this_releases_plugin_passes() {
 
 #[test]
 fn a_plugin_from_another_release_fails_naming_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let bridge = bridge_with(dir.path(), built_bridge());
-    std::fs::write(&bridge.plugin, "export const Old = async () => ({})\n").unwrap();
+    for (name, _) in PLUGIN_FILES {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = bridge_with(dir.path(), built_bridge());
+        let file = bridge.plugin_dir.join(name);
+        std::fs::write(&file, "export const Old = async () => ({})\n").unwrap();
 
-    let reason = bridge.check().unwrap_err();
+        let reason = bridge.check().unwrap_err();
 
-    assert!(
-        reason.contains(&bridge.plugin.display().to_string())
-            && reason.contains("not this release's plugin"),
-        "{reason}"
-    );
+        assert!(
+            reason.contains(&file.display().to_string())
+                && reason.contains("not this release's plugin"),
+            "{reason}"
+        );
+    }
 }
 
 #[test]
 fn a_missing_plugin_fails_naming_it() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = bridge_with(dir.path(), built_bridge());
-    std::fs::remove_file(&bridge.plugin).unwrap();
+    std::fs::remove_file(bridge.plugin_dir.join("cockpit-opencode-plugin.js")).unwrap();
 
     let reason = bridge.check().unwrap_err();
 
@@ -110,8 +114,8 @@ fn a_relative_plugin_path_fails() {
     let dir = tempfile::tempdir().unwrap();
     let mut bridge = bridge_with(dir.path(), built_bridge());
     let cwd = std::env::current_dir().unwrap();
-    let relative = pathdiff(&bridge.plugin, &cwd);
-    bridge.plugin = relative;
+    let relative = pathdiff(&bridge.plugin_dir, &cwd);
+    bridge.plugin_dir = relative;
 
     let reason = bridge.check().unwrap_err();
 

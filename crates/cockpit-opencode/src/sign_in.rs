@@ -7,6 +7,11 @@ use std::time::{Duration, Instant};
 
 use cockpit_provider_api::{SignIn, SignInStatus};
 
+use crate::Generation;
+
+/// Whether the listing names a credential; `None` when it is not one this adapter knows.
+type ReadListing = fn(&str) -> Option<bool>;
+
 impl crate::OpenCode {
     /// Probe the harness's local credentials, giving up after `deadline`. No model request
     /// or login is started; raw output never escapes this adapter.
@@ -17,7 +22,16 @@ impl crate::OpenCode {
                 "run `opencode auth list` in a terminal and check its result",
             )
         };
-        let output = match status_output(&self.program, &["auth", "list"], deadline) {
+        let (arguments, is_signed_in): (&[&str], ReadListing) = match self.generation() {
+            Generation::One => (&["auth", "list"], credential_counts),
+            // Without `--standalone` it would start the background service every other
+            // OpenCode shares, and leave it running.
+            Generation::Two => (
+                &["auth", "list", "--standalone", "--format", "json"],
+                has_connection,
+            ),
+        };
+        let output = match status_output(&self.program, arguments, deadline) {
             Ok(output) => output,
             Err(reason) => return unknown(reason),
         };
@@ -27,9 +41,9 @@ impl crate::OpenCode {
         let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
             return unknown("`opencode auth list` returned unreadable output".to_owned());
         };
-        let Some(signed_in) = credential_counts(stdout) else {
+        let Some(signed_in) = is_signed_in(stdout) else {
             return unknown(
-                "`opencode auth list` did not report recognized credential counts".to_owned(),
+                "`opencode auth list` did not report recognized credentials".to_owned(),
             );
         };
         SignIn {
@@ -41,6 +55,17 @@ impl crate::OpenCode {
             provenance: cockpit_provider_api::Provenance::Discovered,
         }
     }
+}
+
+/// OpenCode 2's `[{"id", "name", "connections": [{"type": "credential" | "env", …}]}]`: an
+/// integration is listed for each saved credential or environment key it found.
+fn has_connection(output: &str) -> Option<bool> {
+    let listed: serde_json::Value = serde_json::from_str(output).ok()?;
+    let mut has_any = false;
+    for integration in listed.as_array()? {
+        has_any |= !integration.get("connections")?.as_array()?.is_empty();
+    }
+    Some(has_any)
 }
 
 // v1.19.5's providers.list prints counts for saved credentials and then environment

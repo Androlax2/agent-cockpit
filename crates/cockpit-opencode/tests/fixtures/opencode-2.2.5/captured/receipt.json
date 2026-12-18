@@ -1,0 +1,16 @@
+{
+  "captured_at": "2026-12-18T16:10:07.114600+00:00",
+  "version": "2.2.5",
+  "events": 29,
+  "model_requests": 16,
+  "unauthenticated_permission_reply": 401,
+  "account_usage": "none; local fixture model",
+  "binary_sha256": "8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050",
+  "raw_events_sha256": "bb3d3b5849653b2ee48ec469cd3a0e1a09c20f1aba43c4d60f942d2960b11c05",
+  "raw_reports_sha256": "73ce027d7d936f1ad1886318384343d4dd2c1d789a96e292b5c8bf9c302914c4",
+  "redactions": [
+    "fixture root -> /fixture; relative root -> fixture",
+    "IDs -> stable equal-length IDs preserving references; slug -> fixture-session",
+    "timestamps -> milliseconds from first session.created + 1; launch port -> <launch-port>"
+  ]
+}

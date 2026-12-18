@@ -335,6 +335,8 @@ fn every_forwarded_event_type_has_a_pinned_event() {
         name.strip_suffix(".json").map(str::to_owned)
     })
     .map(|name| events::normalize(&common::fixture(&name)).unwrap().name)
+    .chain(captured_two().into_iter().map(|event| event.name))
+    .chain(FORM_ENDS.map(|name| events::normalize(&common::fixture_two(name)).unwrap().name))
     .collect();
 
     for forwarded in FORWARDED_EVENTS {
@@ -390,4 +392,69 @@ fn the_native_capture_proves_tool_permission_completion_and_abort_semantics() {
             outcome: TurnOutcome::Failed { .. }
         }
     )));
+}
+
+const FORM_ENDS: [&str; 2] = ["form.replied.json", "form.cancelled.json"];
+
+/// Else the session would keep its question, and refuse messages, until the next turn.
+#[test]
+fn a_dealt_with_form_leaves_the_agent_waiting_without_a_question() {
+    for name in FORM_ENDS {
+        let event = events::normalize(&common::fixture_two(name)).unwrap();
+
+        assert_eq!(event.kind, EventKind::Idle, "{name}");
+    }
+}
+
+fn captured_two() -> Vec<cockpit_provider_api::ProviderEvent> {
+    common::fixture_two("captured/events.jsonl")
+        .lines()
+        .map(|raw| events::normalize(raw).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_opencode_2_capture_holds_each_kind_of_turn() {
+    let captured = captured_two();
+    let has = |kind: EventKind| captured.iter().any(|event| event.kind == kind);
+    let tool = |tool: &str| EventKind::ToolUsed {
+        tool: tool.to_owned(),
+    };
+    let asks = |question: &str| EventKind::NeedsYou {
+        question: Some(question.to_owned()),
+    };
+    let ended = |outcome: TurnOutcome| EventKind::TurnEnded { outcome };
+
+    for kind in [
+        tool("read"),
+        tool("shell"),
+        tool("torlek_fixture_ping"),
+        tool("subagent"),
+        asks("OpenCode asks permission to shell /usr/bin/printf fixture"),
+        asks("Which colour?"),
+        ended(TurnOutcome::Completed),
+        ended(TurnOutcome::Failed {
+            reason: Some("provider.invalid-request".to_owned()),
+        }),
+        EventKind::Idle,
+    ] {
+        assert!(has(kind.clone()), "{kind:?}");
+    }
+    assert!(!has(EventKind::Unknown));
+}
+
+/// An MCP server's form belongs to no conversation (`global`), which the daemon would refuse.
+#[test]
+fn a_form_of_no_conversation_is_reported_without_one() {
+    let event = events::normalize(
+        r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"global","title":"Sign in","fields":[]}}}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        events::bridge_arguments(&event).unwrap(),
+        [
+            "agent", "report", "--state", "waiting", "--dialog", "Sign in"
+        ]
+    );
 }

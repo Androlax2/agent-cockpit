@@ -1,14 +1,20 @@
 //! An OpenCode adapter on fixed paths, the pinned events, and small process helpers.
 #![allow(dead_code, reason = "each test file uses part of these helpers")]
 
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use cockpit_opencode::{Bridge, CONFORMANCE_VERSION, OpenCode};
+use cockpit_opencode::{Bridge, CONFORMANCE_VERSION, CONFORMANCE_VERSION_TWO, OpenCode};
+
+/// A server password of this run alone, as a launch mints one.
+pub fn new_password() -> String {
+    RandomState::new().build_hasher().finish().to_string()
+}
 
 pub fn bridge() -> Bridge {
     Bridge {
-        plugin: PathBuf::from("/opt/cockpit/share/cockpit-opencode-plugin.js"),
+        plugin_dir: PathBuf::from("/opt/cockpit/share/opencode-plugin"),
         bridge_program: PathBuf::from("/opt/cockpit/bin/cockpit-opencode-bridge"),
         cockpit_program: PathBuf::from("/opt/cockpit/bin/cockpit"),
     }
@@ -40,6 +46,15 @@ pub fn fixture(name: &str) -> String {
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
         .trim_end()
         .to_owned()
+}
+
+/// A file recorded from OpenCode 2, such as `captured/events.jsonl`.
+pub fn fixture_two(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("opencode-{CONFORMANCE_VERSION_TWO}"))
+        .join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 pub fn captured(name: &str) -> String {

@@ -72,7 +72,7 @@ fn an_unknown_version_never_reports_tested_capabilities() {
         "/unused/opencode".into(),
         None,
         Some(cockpit_opencode::Bridge {
-            plugin: "/unused/cockpit-opencode-plugin.js".into(),
+            plugin_dir: "/unused/opencode-plugin".into(),
             bridge_program: "/unused/cockpit-opencode-bridge".into(),
             cockpit_program: "/unused/cockpit".into(),
         }),
@@ -154,7 +154,7 @@ fn the_shipped_adapters_sandbox_declarations_are_accepted_together() {
         "/unused/opencode".into(),
         None,
         Some(cockpit_opencode::Bridge {
-            plugin: "/unused/cockpit-opencode-plugin.js".into(),
+            plugin_dir: "/unused/opencode-plugin".into(),
             bridge_program: "/unused/cockpit-opencode-bridge".into(),
             cockpit_program: "/unused/cockpit".into(),
         }),
