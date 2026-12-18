@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,10 @@ pub const LOG_FILE: &str = "opencode-server.log";
 
 /// How long the server may take to listen.
 const START_DEADLINE: Duration = Duration::from_secs(30);
-/// How long the server may take to stop once its standard input closed.
+/// How long the server may convert OpenCode 1's conversations without getting further.
+const STALL_DEADLINE: Duration = Duration::from_secs(300);
+/// How long the server may take to stop once its standard input closed, and the terminal UI
+/// once it was told to.
 const STOP_DEADLINE: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage: torlek-opencode-bridge session --opencode <program> --log <file> \
@@ -90,6 +93,11 @@ impl Options {
         })
     }
 
+    /// Where to read what the server said, for an error.
+    fn output(&self) -> String {
+        format!("its output is in {}", self.log.display())
+    }
+
     /// The conversation the terminal UI resumes.
     fn resumed(&self) -> Result<Option<ConversationId>, String> {
         let [flag, id, ..] = &self.ui_arguments[..] else {
@@ -122,21 +130,47 @@ pub fn run(arguments: &[OsString]) -> Result<ExitCode, String> {
     let client = Server::new(Generation::Two, options.port, password);
     let status = wait_until_listening(&options, &mut server, log)
         .and_then(|()| match options.resumed()? {
-            Some(conversation) => wait_for_conversation(&client, &conversation),
+            Some(conversation) => wait_for_conversation(&options, &client, &conversation),
             None => Ok(()),
         })
-        .and_then(|()| {
-            Command::new(&options.opencode)
-                .args([OsStr::new("--server"), OsStr::new(&address(options.port))])
-                .args(&options.ui_arguments)
-                .status()
-                .map_err(|error| format!("cannot run {}: {error}", options.opencode.display()))
-        });
+        .and_then(|()| run_ui(&options, &mut server));
     stop(server);
     Ok(status?
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+/// Runs the terminal UI until it ends. It would wait forever for a server that is gone, so
+/// the server's end ends it, and is this session's failure.
+fn run_ui(options: &Options, server: &mut Child) -> Result<ExitStatus, String> {
+    let failed = |error| format!("cannot run {}: {error}", options.opencode.display());
+    let mut ui = Command::new(&options.opencode)
+        .args([OsStr::new("--server"), OsStr::new(&address(options.port))])
+        .args(&options.ui_arguments)
+        .spawn()
+        .map_err(failed)?;
+    loop {
+        if let Some(status) = ui.try_wait().map_err(failed)? {
+            return Ok(status);
+        }
+        if let Ok(Some(ended)) = server.try_wait() {
+            // A request to end, so it gives the terminal back as it found it.
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_child(&ui),
+                rustix::process::Signal::TERM,
+            );
+            if !has_ended_in_time(&mut ui) {
+                let _ = ui.kill();
+                let _ = ui.wait();
+            }
+            return Err(format!(
+                "OpenCode's server ended during the session ({ended}); {}",
+                options.output()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn address(port: u16) -> String {
@@ -164,7 +198,7 @@ fn start_server(options: &Options, log: &File) -> Result<Child, String> {
 fn wait_until_listening(options: &Options, server: &mut Child, log: File) -> Result<(), String> {
     let stdout = server.stdout.take().ok_or("the server has no output")?;
     let expected = address(options.port);
-    let output = format!("its output is in {}", options.log.display());
+    let output = options.output();
     match announced_address(stdout, log).recv_timeout(START_DEADLINE) {
         Ok(announced) if announced == expected => Ok(()),
         Ok(announced) => Err(format!(
@@ -204,10 +238,14 @@ fn announced_address(stdout: ChildStdout, mut log: File) -> mpsc::Receiver<Strin
 
 /// Waits until the server knows `conversation`. OpenCode 2's `--session` would open an empty
 /// conversation under an id it does not know, so an unknown one is refused here.
-fn wait_for_conversation(server: &Server, conversation: &ConversationId) -> Result<(), String> {
-    let mut is_announced = false;
+fn wait_for_conversation(
+    options: &Options,
+    server: &Server,
+    conversation: &ConversationId,
+) -> Result<(), String> {
+    let mut last_progress: Option<(serde_json::Value, Instant)> = None;
     loop {
-        match server
+        let progress = match server
             .conversation(conversation)
             .map_err(|error| error.to_string())?
         {
@@ -218,11 +256,25 @@ fn wait_for_conversation(server: &Server, conversation: &ConversationId) -> Resu
                     conversation.as_str()
                 ));
             }
-            ConversationState::Pending if !is_announced => {
-                is_announced = true;
-                println!("Waiting for OpenCode to convert its earlier conversations…");
+            ConversationState::Pending(progress) => progress,
+        };
+        match &last_progress {
+            Some((last, since)) if *last == progress => {
+                if since.elapsed() > STALL_DEADLINE {
+                    return Err(format!(
+                        "OpenCode got no further in converting its earlier conversations for \
+                         {} s; {}",
+                        STALL_DEADLINE.as_secs(),
+                        options.output()
+                    ));
+                }
             }
-            ConversationState::Pending => {}
+            _ => {
+                if last_progress.is_none() {
+                    println!("Waiting for OpenCode to convert its earlier conversations…");
+                }
+                last_progress = Some((progress, Instant::now()));
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -232,14 +284,22 @@ fn wait_for_conversation(server: &Server, conversation: &ConversationId) -> Resu
 /// has not stopped by [`STOP_DEADLINE`].
 fn stop(mut server: Child) {
     drop(server.stdin.take());
-    let ends_at = Instant::now() + STOP_DEADLINE;
-    while Instant::now() < ends_at {
-        if let Ok(Some(_)) = server.try_wait() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    if has_ended_in_time(&mut server) {
+        return;
     }
     let group = rustix::process::Pid::from_child(&server);
     let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     let _ = server.wait();
+}
+
+/// Whether `child` ends within [`STOP_DEADLINE`].
+fn has_ended_in_time(child: &mut Child) -> bool {
+    let ends_at = Instant::now() + STOP_DEADLINE;
+    while Instant::now() < ends_at {
+        if let Ok(Some(_)) = child.try_wait() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }

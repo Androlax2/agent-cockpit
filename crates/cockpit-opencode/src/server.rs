@@ -270,19 +270,26 @@ impl Server {
         &self,
         session: &ConversationId,
     ) -> Result<ConversationState, ServerError> {
-        let path = format!("/api/session/{}", session_id(session)?);
-        let response = self.send(Method::Get, &path, None, REQUEST_DEADLINE)?;
-        match response.status {
-            200 => return Ok(ConversationState::Ready),
-            503 => return Ok(ConversationState::Pending),
-            404 => {}
-            _ => return Err(self.refusal(&path, &response)),
+        let session_path = format!("/api/session/{}", session_id(session)?);
+        let look_up = || {
+            let response = self.send(Method::Get, &session_path, None, REQUEST_DEADLINE)?;
+            match response.status {
+                200 => Ok(ConversationState::Ready),
+                503 => Ok(ConversationState::Pending(serde_json::Value::Null)),
+                404 => Ok(ConversationState::Unknown),
+                _ => Err(self.refusal(&session_path, &response)),
+            }
+        };
+        let state = look_up()?;
+        if state != ConversationState::Unknown {
+            return Ok(state);
         }
         let path = "/api/experimental/migration/v1";
         let migration = self.json(Method::Get, path, None, REQUEST_DEADLINE)?;
         match migration.get("status").and_then(serde_json::Value::as_str) {
-            Some("required" | "running") => Ok(ConversationState::Pending),
-            Some("completed") => Ok(ConversationState::Unknown),
+            Some("required" | "running") => Ok(ConversationState::Pending(migration)),
+            // It may have been converted since the first look.
+            Some("completed") => look_up(),
             _ => Err(unexpected(path, &migration)),
         }
     }
@@ -388,11 +395,12 @@ impl Server {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConversationState {
     Ready,
-    /// The server is starting or still converting OpenCode 1's conversations.
-    Pending,
+    /// The server is starting or still converting OpenCode 1's conversations: its own words
+    /// on how far it is.
+    Pending(serde_json::Value),
     Unknown,
 }
 

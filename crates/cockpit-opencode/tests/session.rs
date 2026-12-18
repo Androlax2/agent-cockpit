@@ -185,12 +185,50 @@ fn a_resumed_conversation_waits_until_it_is_converted() {
     );
 }
 
+#[test]
+fn a_conversation_converted_between_two_requests_is_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = fake_opencode(dir.path(), ANNOUNCING);
+    let port = api(&[(404, "{}"), (200, r#"{"status":"completed"}"#), (200, "{}")]);
+
+    let output = session(dir.path(), &opencode, port, &["--session", "ses_1"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(3), "{}", errors(&output));
+}
+
+/// The terminal UI would keep trying to reach its server.
+#[test]
+fn a_server_that_ends_during_the_session_ends_it_naming_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = common::script(
+        dir.path(),
+        "opencode",
+        &format!(
+            "cd '{}'\nif [ \"$1\" = serve ]; then echo \"{{\\\"url\\\":\\\"http://127.0.0.1:$6\\\"}}\"; \
+             while [ ! -e ui.started ]; do sleep 0.02; done; exit 7; fi\n\
+             trap 'echo ended > ui.ended; exit 0' TERM\n: > ui.started\n\
+             while :; do sleep 0.02; done",
+            dir.path().display()
+        ),
+    );
+
+    let output = session(dir.path(), &opencode, 41731, &[]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let errors = errors(&output);
+    assert!(errors.contains("ended during the session"), "{errors}");
+    assert!(errors.contains("opencode-server.log"), "{errors}");
+    assert!(dir.path().join("ui.ended").exists());
+}
+
 /// OpenCode 2 would open an empty conversation under the id instead.
 #[test]
 fn a_conversation_opencode_does_not_have_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let opencode = fake_opencode(dir.path(), ANNOUNCING);
-    let port = api(&[(404, "{}"), (200, r#"{"status":"completed"}"#)]);
+    let port = api(&[(404, "{}"), (200, r#"{"status":"completed"}"#), (404, "{}")]);
 
     let output = session(dir.path(), &opencode, port, &["--session", "ses_1"])
         .output()

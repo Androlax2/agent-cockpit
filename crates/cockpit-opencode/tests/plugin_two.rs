@@ -148,6 +148,52 @@ fn only_the_dialogs_of_a_subagent_are_forwarded_under_its_root_session() {
 }
 
 #[test]
+fn a_turn_without_a_model_call_carries_no_earlier_tokens() {
+    let step = event(
+        "session.step.ended",
+        json!({ "sessionID": "ses_1", "tokens": { "input": 150_000 } }),
+    );
+    let of_session = |event_type: &str| event(event_type, json!({ "sessionID": "ses_1" }));
+    let started = of_session("session.execution.started");
+    let succeeded = of_session("session.execution.succeeded");
+    let after_an_interrupt = [
+        started.clone(),
+        step.clone(),
+        of_session("session.execution.interrupted"),
+        started.clone(),
+        succeeded.clone(),
+    ];
+    let after_a_compaction = [
+        started,
+        step,
+        of_session("session.compaction.ended"),
+        succeeded.clone(),
+    ];
+
+    for events in [&after_an_interrupt[..], &after_a_compaction] {
+        let (received, _) = run_plugin(events, &serving());
+
+        assert_eq!(received.last(), Some(&succeeded));
+    }
+}
+
+/// During a turn the tool that asked ends next, and the agent works on.
+#[test]
+fn the_end_of_a_form_is_forwarded_only_between_turns() {
+    let replied = event(
+        "form.replied",
+        json!({ "id": "frm_1", "sessionID": "global", "answer": {} }),
+    );
+    let started = event("session.execution.started", json!({ "sessionID": "ses_1" }));
+
+    let (between, _) = run_plugin(std::slice::from_ref(&replied), &serving());
+    let (during, _) = run_plugin(&[started.clone(), replied.clone()], &serving());
+
+    assert_eq!(between, [replied]);
+    assert_eq!(during, [started]);
+}
+
+#[test]
 fn the_brief_joins_the_system_prompt_of_the_agent_and_of_a_compaction() {
     let (_, prompts) = run_plugin(&[], &serving());
 

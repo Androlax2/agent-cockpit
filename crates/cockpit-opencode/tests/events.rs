@@ -336,6 +336,7 @@ fn every_forwarded_event_type_has_a_pinned_event() {
     })
     .map(|name| events::normalize(&common::fixture(&name)).unwrap().name)
     .chain(captured_two().into_iter().map(|event| event.name))
+    .chain(FORM_ENDS.map(|name| events::normalize(&common::fixture_two(name)).unwrap().name))
     .collect();
 
     for forwarded in FORWARDED_EVENTS {
@@ -391,6 +392,18 @@ fn the_native_capture_proves_tool_permission_completion_and_abort_semantics() {
             outcome: TurnOutcome::Failed { .. }
         }
     )));
+}
+
+const FORM_ENDS: [&str; 2] = ["form.replied.json", "form.cancelled.json"];
+
+/// Else the session would keep its question, and refuse messages, until the next turn.
+#[test]
+fn a_dealt_with_form_leaves_the_agent_waiting_without_a_question() {
+    for name in FORM_ENDS {
+        let event = events::normalize(&common::fixture_two(name)).unwrap();
+
+        assert_eq!(event.kind, EventKind::Idle, "{name}");
+    }
 }
 
 fn captured_two() -> Vec<cockpit_provider_api::ProviderEvent> {

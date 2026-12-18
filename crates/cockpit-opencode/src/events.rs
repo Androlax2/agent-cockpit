@@ -13,7 +13,7 @@ use cockpit_provider_api::{
 
 /// The event types the plugin forwards, each only in the forms [`normalize`] maps to an
 /// activity; the plugin's own `FORWARDED` list must match (a test compares them).
-pub const FORWARDED_EVENTS: [&str; 16] = [
+pub const FORWARDED_EVENTS: [&str; 18] = [
     "session.created",
     "session.status",
     "permission.asked",
@@ -30,6 +30,8 @@ pub const FORWARDED_EVENTS: [&str; 16] = [
     "session.tool.success",
     "session.tool.failed",
     "form.created",
+    "form.replied",
+    "form.cancelled",
 ];
 
 /// Assistant `finish` reasons after which OpenCode's loop goes on: the turn is not over.
@@ -130,6 +132,8 @@ pub fn normalize(event: &str) -> Result<ProviderEvent, EventError> {
                 .or(text("/form/title"))
                 .map(str::to_owned),
         },
+        // Forwarded only between turns: during one, the tool that asked ends next.
+        "form.replied" | "form.cancelled" => EventKind::Idle,
         "session.execution.started" => EventKind::PromptSubmitted,
         "session.execution.succeeded" => EventKind::TurnEnded {
             outcome: TurnOutcome::Completed,

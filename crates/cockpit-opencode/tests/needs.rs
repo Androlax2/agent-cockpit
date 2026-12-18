@@ -27,6 +27,22 @@ fn it_reads_only_its_install_folder_from_the_owner_s_home() {
     assert_eq!(strings(&opencode().needs().unwrap().read), ["~/.opencode"]);
 }
 
+/// The sandbox binds the launcher OpenCode 2 starts behind, not `opencode` itself.
+#[test]
+fn opencode_2_also_reads_its_program_elsewhere_in_the_owner_s_home() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let reads = |program: PathBuf| {
+        let opencode = OpenCode::new(program, Some("2.2.5".to_owned()), None);
+        strings(&opencode.needs().unwrap().read)
+    };
+
+    assert_eq!(
+        reads(home.join("torlek-fixture-bin/opencode")),
+        ["~/.opencode", "~/torlek-fixture-bin/opencode"]
+    );
+    assert_eq!(reads(home.join(".opencode/bin/opencode")), ["~/.opencode"]);
+}
+
 #[test]
 fn it_names_its_credential_files_variables_and_hosts() {
     let credentials = opencode().credentials().unwrap();
@@ -37,6 +53,8 @@ fn it_names_its_credential_files_variables_and_hosts() {
             "~/.local/share/opencode/auth.json",
             "~/.local/share/opencode/account.json",
             "~/.local/share/opencode/opencode.db",
+            "~/.local/share/opencode/opencode.db-wal",
+            "~/.local/share/opencode/opencode.db-shm",
             "~/.config/github-copilot",
         ]
     );

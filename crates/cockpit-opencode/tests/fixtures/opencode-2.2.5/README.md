@@ -5,6 +5,8 @@ isolated home with a local canned model: no account, no credential and no paid m
 
 - `help.txt`, `serve-help.txt`: what `opencode --help` and `opencode serve --help` printed, less
   trailing spaces. `tests/probe.rs` runs the probe on them.
+- `form.replied.json`, `form.cancelled.json`: written from the event schemas at tag `v2.2.5`
+  (`packages/schema/src/form.ts`), not recorded: the run answers no form between turns.
 - [`captured/events.jsonl`](captured/events.jsonl): the 29 events the plugin forwarded, in
   order. Two fields are the plugin's, not OpenCode's: `data.name` on a tool's end and
   `data.tokens` on a turn's end, both from OpenCode events just before.

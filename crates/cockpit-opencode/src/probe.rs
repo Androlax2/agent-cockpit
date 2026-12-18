@@ -15,6 +15,9 @@ use crate::{
 /// How long `opencode --help` may take.
 const HELP_DEADLINE: Duration = Duration::from_secs(5);
 
+/// The words that print a help page, and the flags it must document.
+type HelpPage = (&'static [&'static str], &'static [&'static str]);
+
 /// What the OpenCode at `program`, running `version`, lacks of what the adapter relies on:
 /// each launch flag in `opencode --help` (and, for OpenCode 2's server, in
 /// `opencode serve --help`), each environment variable the adapter sets and the
@@ -23,7 +26,7 @@ const HELP_DEADLINE: Duration = Duration::from_secs(5);
 /// a launch with a compaction threshold, so its loss takes away that capability alone (#783).
 /// An error when OpenCode cannot be asked or read, which says nothing about the version.
 pub fn probe(program: &Path, version: &str) -> Result<Probe, ProbeError> {
-    let (helps, variables, setting): (&[(&[&str], &[&str])], &[&str], &str) =
+    let (helps, variables, setting): (&[HelpPage], &[&str], &str) =
         match Generation::of(Some(version)) {
             Generation::One => (
                 &[(&["--help"], &LAUNCH_FLAGS)],

@@ -9,6 +9,9 @@ use cockpit_provider_api::{SignIn, SignInStatus};
 
 use crate::Generation;
 
+/// Whether the listing names a credential; `None` when it is not one this adapter knows.
+type ReadListing = fn(&str) -> Option<bool>;
+
 impl crate::OpenCode {
     /// Probe the harness's local credentials, giving up after `deadline`. No model request
     /// or login is started; raw output never escapes this adapter.
@@ -19,8 +22,7 @@ impl crate::OpenCode {
                 "run `opencode auth list` in a terminal and check its result",
             )
         };
-        let (arguments, is_signed_in): (&[&str], fn(&str) -> Option<bool>) = match self.generation()
-        {
+        let (arguments, is_signed_in): (&[&str], ReadListing) = match self.generation() {
             Generation::One => (&["auth", "list"], credential_counts),
             // Without `--standalone` it would start the background service every other
             // OpenCode shares, and leave it running.

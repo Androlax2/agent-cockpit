@@ -353,6 +353,13 @@ impl OpenCode {
         }
     }
 
+    /// The program behind any links, since a sandbox binds the file and not the link.
+    fn installed_program(&self) -> PathBuf {
+        self.program
+            .canonicalize()
+            .unwrap_or_else(|_| self.program.clone())
+    }
+
     fn generation(&self) -> Generation {
         Generation::of(self.version.as_deref())
     }
@@ -509,7 +516,10 @@ impl Provider for OpenCode {
     }
 
     fn needs(&self) -> Result<Needs, InvalidValue> {
-        needs::needs()
+        match self.generation() {
+            Generation::One => needs::needs(),
+            Generation::Two => needs::needs_with(&self.installed_program()),
+        }
     }
 
     fn credentials(&self) -> Result<Credentials, InvalidValue> {
@@ -536,7 +546,7 @@ impl Provider for OpenCode {
             ),
             (Generation::Two, Some(bridge)) => (
                 bridge.bridge_program.clone(),
-                session::arguments(&self.program, request.session_dir, server_words),
+                session::arguments(&self.installed_program(), request.session_dir, server_words),
                 vec![("OPENCODE_PASSWORD".into(), new_password()?.into())],
             ),
             // OpenCode 2's own private server, on a port and password only it knows: without

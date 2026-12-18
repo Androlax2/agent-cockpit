@@ -13,13 +13,13 @@ rules below describe OpenCode 1, and hold for OpenCode 2 except for this table.
 
 | Part | OpenCode 2 |
 | --- | --- |
-| Launch | `torlek-opencode-bridge session` (`src/session.rs`) starts `opencode serve --stdio` on the launch's port and password, then the terminal UI with `--server`, and exits with the UI's status. The server ends when its standard input closes, so it never outlives the session. Its output is in `opencode-server.log` in the session's folder. Without the bridge: `opencode --standalone` |
+| Launch | `torlek-opencode-bridge session` (`src/session.rs`) starts `opencode serve --stdio` on the launch's port and password, then the terminal UI with `--server`, and exits with the UI's status. The server ends when its standard input closes, so it never outlives the session; the session fails when the server ends first. Its output is in `opencode-server.log` in the session's folder. Without the bridge: `opencode --standalone` |
 | Password | `OPENCODE_PASSWORD`, sent only once the server printed the launch's address; the user is always `opencode` |
-| Resume | Refused when OpenCode does not have the conversation, which `--session` would create empty. OpenCode 2 converts OpenCode 1's conversations at its first start, and a resume waits for that |
+| Resume | Refused when OpenCode does not have the conversation, which `--session` would create empty. OpenCode 2 converts OpenCode 1's conversations at its first start, and a resume waits for that, up to 5 minutes without progress |
 | Server API | Under `/api`. A command is accepted at once and names no message or source. Cancelling without a turn is refused. A variant is refused: it belongs to the session's model |
 | Configuration | `plugins`, `mcp.servers` (`codemode: false`), `skills`, `permissions` and `compaction.buffer`, joined to the owner's inline configuration in either form |
 | Plugin | The folder, through `plugin/index.js`, which runs the same plugin and knows its server by the `--port` among its process's words. It also adds the brief to a compaction's request |
-| Events | `session.execution.*` start and end a turn, with `error.type` as the failure's reason; `session.tool.success` and `failed`; `form.created` for a question. The plugin adds the tool's name and the turn's tokens |
+| Events | `session.execution.*` start and end a turn, with `error.type` as the failure's reason; `session.tool.success` and `failed`; `form.created` for a question, and its reply or cancel between turns. The plugin adds the tool's name and the turn's tokens |
 | Sign-in | `opencode auth list --standalone --format json`; without the flag it would start the shared background service |
 
 ## Rules

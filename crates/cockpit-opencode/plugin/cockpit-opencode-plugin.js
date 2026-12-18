@@ -35,9 +35,12 @@ const FORWARDED = [
   "session.tool.success",
   "session.tool.failed",
   "form.created",
+  "form.replied",
+  "form.cancelled",
 ]
 
 const DIALOGS = ["permission.asked", "question.asked", "form.created"]
+const FORM_ENDS = ["form.replied", "form.cancelled"]
 
 // How long `cockpit brief` may take before the prompt goes without it.
 const BRIEF_DEADLINE_MS = 10000
@@ -73,6 +76,8 @@ export const CockpitBridge = async ({ serverUrl }) => {
   // model call.
   const toolNames = new Map()
   const lastTokens = new Map()
+  // OpenCode 2: the sessions whose turn is under way.
+  const executing = new Set()
   const take = (map, key) => {
     const value = map.get(key)
     map.delete(key)
@@ -90,9 +95,21 @@ export const CockpitBridge = async ({ serverUrl }) => {
       case "session.step.ended":
         lastTokens.set(properties.sessionID, properties.tokens)
         break
+      case "session.execution.started":
+        executing.add(properties.sessionID)
+        lastTokens.delete(properties.sessionID)
+        break
+      // The count before a compaction is not the context after it.
+      case "session.compaction.ended":
+        lastTokens.delete(properties.sessionID)
+        break
       case "session.execution.succeeded":
       case "session.execution.failed":
         properties.tokens = take(lastTokens, properties.sessionID)
+        executing.delete(properties.sessionID)
+        break
+      case "session.execution.interrupted":
+        executing.delete(properties.sessionID)
         break
     }
   }
@@ -110,6 +127,8 @@ export const CockpitBridge = async ({ serverUrl }) => {
       roots.set(properties.info?.id ?? properties.sessionID, parentID)
       return false
     }
+    // Between turns nothing else says that the owner dealt with a form, an MCP server's say.
+    if (FORM_ENDS.includes(event.type)) return ![...executing].some((id) => !roots.has(id))
     if (roots.has(sessionOf(properties))) return DIALOGS.includes(event.type)
     switch (event.type) {
       case "session.status":
