@@ -11,6 +11,8 @@ fn column_with(bell_words: &[&str]) -> std::process::Output {
             "dev",
             "--state-dir",
             "/nonexistent/state",
+            "--torlek",
+            "/nonexistent/torlek",
         ])
         .args(bell_words)
         .env_clear()

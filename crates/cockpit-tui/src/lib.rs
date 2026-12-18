@@ -14,6 +14,7 @@ mod quota;
 mod render;
 mod task_form;
 mod tasks;
+mod versions;
 mod workflows;
 
 pub use app::{App, Confirm, Focus, Key, Overlay, Step};

@@ -1,13 +1,15 @@
-//! `torlek update` and the update notice (#617). A newer release is announced and the owner
-//! chooses: update (the exact commands for this installation, printed, never run), later
-//! (postpone the notice three days), skip this version, or turn automatic checks off.
+//! `torlek update`, the update notice (#617) and what the TUI shows (#1497). A newer release
+//! is announced and the owner chooses: update (the exact commands for this installation,
+//! printed, never run), later (postpone the notice three days), skip this version, or turn
+//! automatic checks off.
 //!
 //! A check only asks the release list of the official repository for text. It downloads,
 //! installs, restarts and migrates nothing, on any path: the owner runs the printed commands
 //! themselves, and `torlek daemon install` (the existing way to replace a running daemon)
 //! is the last of them. Decided with the owner on 2026-11-04: check at most once a day, only
 //! when an interactive command runs, within 3 seconds, cached; see
-//! `docs/decisions/2026-11-04-617-update-notice.md`.
+//! `docs/decisions/2026-11-04-617-update-notice.md`. The open TUI checks under the same rules
+//! (`docs/decisions/2026-12-18-1497-tui-versions.md`).
 
 mod release;
 mod state;
@@ -20,6 +22,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use crate::daemon::{fail, utf8_words};
 use release::{Installed, Latest, Offer};
+use serde_json::{Value, json};
 use state::{POSTPONE_SECONDS, UpdateState};
 
 const REPOSITORY_URL: &str = "https://github.com/Androlax2/agent-cockpit";
@@ -32,11 +35,15 @@ const NOTES_EXCERPT_LINES: usize = 15;
 const STATE_FILE: &str = "update.json";
 
 enum Verb {
+    /// What `torlek-tui` reads (#1497).
+    Status,
     Show,
     Check,
     Later,
     Skip,
-    Checks { is_on: bool },
+    Checks {
+        is_on: bool,
+    },
 }
 
 pub(crate) fn run(arguments: &[OsString]) -> Result<ExitCode, String> {
@@ -47,6 +54,7 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<ExitCode, String> {
 fn parse(arguments: &[OsString]) -> Result<Verb, String> {
     match utf8_words(arguments)?[..] {
         [] => Ok(Verb::Show),
+        ["status"] => Ok(Verb::Status),
         ["check"] => Ok(Verb::Check),
         ["later"] => Ok(Verb::Later),
         ["skip"] => Ok(Verb::Skip),
@@ -106,6 +114,10 @@ pub(crate) fn now() -> i64 {
 }
 
 fn execute(verb: Verb) -> Result<ExitCode, String> {
+    if matches!(verb, Verb::Status) {
+        outln!("{}", status());
+        return Ok(ExitCode::SUCCESS);
+    }
     let Some(installation) = find_installation()? else {
         outln!(
             "this torlek is not from a release bundle, so it has no release to compare: \
@@ -115,6 +127,7 @@ fn execute(verb: Verb) -> Result<ExitCode, String> {
     };
     let mut state = state::load(&installation.state_path)?;
     match verb {
+        Verb::Status => unreachable!("answered above, without an installation"),
         Verb::Show => show(&installation, &state),
         Verb::Check => check(&installation, &mut state),
         Verb::Later => {
@@ -212,8 +225,7 @@ fn check(installation: &Installation, state: &mut UpdateState) -> Result<ExitCod
 pub(crate) fn notice_if_due() {
     let is_interactive = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
     // An agent session's tmux pane is a terminal too; updates are the owner's choice.
-    let is_agent_session = std::env::var_os("TORLEK_SESSION").is_some();
-    if !is_interactive || is_agent_session {
+    if !is_interactive || crate::agent::is_in_a_session() {
         return;
     }
     // A failed check must not interrupt the command it rode on: `torlek update` is where a
@@ -223,29 +235,85 @@ pub(crate) fn notice_if_due() {
     }
 }
 
+/// `torlek update status`: the installed release, the newer one that may be shown, how this
+/// installation is updated when `torlek update` has no commands for it, and why any of that
+/// could not be read, as one JSON object. `torlek-tui` runs the installed `torlek` for it
+/// (#1497), so a TUI left open across an install reads the new release's answer: add fields,
+/// never rename or remove one.
+fn status() -> Value {
+    let mut status = json!({
+        "installed": env!("CARGO_PKG_VERSION"),
+        "offer": null,
+        "route": null,
+        "problem": null,
+    });
+    let installation = match find_installation() {
+        Ok(Some(installation)) => installation,
+        Ok(None) => {
+            status["route"] = json!(
+                "this torlek is not from a release bundle: update it the way you installed it"
+            );
+            return status;
+        }
+        Err(problem) => {
+            status["problem"] = json!(problem);
+            return status;
+        }
+    };
+    status["installed"] = json!(installation.installed.version.to_string());
+    status["route"] = json!(unsupported_route(&installation));
+    if crate::agent::is_in_a_session() {
+        return status;
+    }
+    let now = now();
+    match check_if_due(&installation, now) {
+        Ok(state) => {
+            if let Some(offer) = state.offer_to_show(&installation.installed, now) {
+                status["offer"] = json!({
+                    "version": offer.version.to_string(),
+                    "url": offer.page_url(),
+                    // Cleaned when it was read from the list, and again here: the cache is a
+                    // file anything of the owner's can write.
+                    "notes": release::printable_excerpt(&offer.notes),
+                });
+            }
+        }
+        Err(problem) => status["problem"] = json!(problem),
+    }
+    status
+}
+
+/// The stored state, after asking the release list when the day's check is due.
+fn check_if_due(installation: &Installation, now: i64) -> Result<UpdateState, String> {
+    let mut state = state::load(&installation.state_path)?;
+    if !state.is_check_due(now) {
+        return Ok(state);
+    }
+    // Saved before the request: if the state cannot be written, no request is made, so
+    // an unwritable state directory cannot make every command wait for the network.
+    state.last_attempt_at = Some(now);
+    state::save(&installation.state_path, &state)?;
+    let found = fetch_release_list()
+        .and_then(|release_list| release::latest_release(&release_list, &installation.installed));
+    // Read again: the owner may have said later, skip or checks off during the request.
+    state = state::load(&installation.state_path)?;
+    // A failed check keeps the previous answer; the attempt is recorded all the same.
+    if let Ok(latest) = found {
+        state.latest = match latest {
+            Latest::Available(offer) => Some(offer),
+            Latest::UpToDate | Latest::NoArchiveForPlatform(_) => None,
+        };
+        state::save(&installation.state_path, &state)?;
+    }
+    Ok(state)
+}
+
 fn due_notice() -> Result<Option<String>, String> {
     let Some(installation) = find_installation()? else {
         return Ok(None);
     };
-    let mut state = state::load(&installation.state_path)?;
     let now = now();
-    if state.is_check_due(now) {
-        // Saved before the request: if the state cannot be written, no request is made, so
-        // an unwritable state directory cannot make every command wait for the network.
-        state.last_attempt_at = Some(now);
-        state::save(&installation.state_path, &state)?;
-        let found = fetch_release_list().and_then(|release_list| {
-            release::latest_release(&release_list, &installation.installed)
-        });
-        // A failed check keeps the previous answer; the attempt is recorded all the same.
-        if let Ok(latest) = found {
-            state.latest = match latest {
-                Latest::Available(offer) => Some(offer),
-                Latest::UpToDate | Latest::NoArchiveForPlatform(_) => None,
-            };
-        }
-        state::save(&installation.state_path, &state)?;
-    }
+    let mut state = check_if_due(&installation, now)?;
     let Some(offer) = state
         .offer_to_announce(&installation.installed, now)
         .cloned()
@@ -301,10 +369,9 @@ fn print_offer(installation: &Installation, offer: &Offer) {
     );
 }
 
-/// The concrete update for this installation, as text for the owner to run. Only the archive
-/// route of the README exists today (packages are #562, #563 and #565): any other
-/// installation is said to be unsupported rather than guessed at.
-fn update_instructions(installation: &Installation, offer: &Offer) -> String {
+/// Why `torlek update` has no commands for this installation; `None` for the README's archive
+/// route, which it has them for.
+fn unsupported_route(installation: &Installation) -> Option<String> {
     let installed = &installation.installed;
     let current_archive = installed.archive_name(&installed.version);
     let has_archive_name = installation
@@ -317,15 +384,25 @@ fn update_instructions(installation: &Installation, offer: &Offer) -> String {
         .canonicalize()
         .unwrap_or_else(|_| installation.readme_unpack_dir.clone());
     let is_unpacked_where_readme_says = installation.prefix.parent() == Some(unpack_dir.as_path());
-    if !(has_archive_name && is_unpacked_where_readme_says) {
-        return format!(
+    (!(has_archive_name && is_unpacked_where_readme_says)).then(|| {
+        format!(
             "this installation ({}) is not a release archive unpacked in {}, so torlek cannot say how \
-             to update it: update it the way you installed it, or install the archive from {}\n",
+             to update it: update it the way you installed it, or install the archive from {}",
             installation.prefix.display(),
             installation.readme_unpack_dir.display(),
             REPOSITORY_URL
-        );
+        )
+    })
+}
+
+/// The concrete update for this installation, as text for the owner to run. Only the archive
+/// route of the README exists today (packages are #562, #563 and #565): any other
+/// installation is said to be unsupported rather than guessed at.
+fn update_instructions(installation: &Installation, offer: &Offer) -> String {
+    if let Some(route) = unsupported_route(installation) {
+        return format!("{route}\n");
     }
+    let installed = &installation.installed;
     let version = &offer.version;
     let tag = offer.tag();
     let archive = installed.archive_name(version);

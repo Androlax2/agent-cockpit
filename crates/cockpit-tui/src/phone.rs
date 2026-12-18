@@ -123,10 +123,10 @@ fn handled(used: &'static str, send: Option<Command>) -> OpenOutcome {
     }
 }
 
-pub(crate) fn draw(app: &App, frame: &mut Frame<'_>, now: Instant) {
+pub(crate) fn draw(app: &App, frame: &mut Frame<'_>, area: Rect, now: Instant) {
     match &app.phone_open {
-        Some(open) => draw_bar(app, open, frame, frame.area(), now),
-        None => draw_list(app, frame, frame.area(), now),
+        Some(open) => draw_bar(app, open, frame, area, now),
+        None => draw_list(app, frame, area, now),
     }
 }
 

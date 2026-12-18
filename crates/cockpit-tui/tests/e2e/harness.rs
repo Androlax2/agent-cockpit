@@ -210,6 +210,13 @@ pub struct Cockpit {
     daemon: Option<Child>,
     socket: PathBuf,
     terminal: Option<Terminal>,
+    /// The `torlek` the owner runs `tui` with: the built one, or an installed bundle's.
+    torlek: PathBuf,
+    /// `XDG_STATE_HOME` of the owner's shell, when it is not the daemon's.
+    owner_state_home: Option<PathBuf>,
+    /// The installed bundles, under Cargo's target directory, where the programs can be
+    /// hard-linked rather than copied into `/tmp`.
+    bundles: Option<tempfile::TempDir>,
     _dir: tempfile::TempDir,
 }
 
@@ -271,6 +278,9 @@ impl Cockpit {
             kind,
             daemon: None,
             terminal: None,
+            torlek: programs().cockpit.clone(),
+            owner_state_home: None,
+            bundles: None,
             _dir: dir,
         };
         cockpit.start_daemon();
@@ -470,8 +480,133 @@ impl Cockpit {
         self.cockpit(&["project", "add", root.to_str().unwrap(), "--name", PROJECT]);
     }
 
+    /// Installs the built `torlek` and `torlek-tui` as the release bundle of `release`, which
+    /// [`Cockpit::attach`] then runs. In the README's route, `~/.local/lib/torlek` holds it
+    /// and `~/.local/bin/torlek` links to it; otherwise it is some other installation.
+    pub fn install(&mut self, release: &str, is_readme_route: bool) {
+        if self.bundles.is_none() {
+            let bundles = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("bundles");
+            if is_readme_route {
+                std::fs::create_dir_all(self.root.join(".local/lib")).unwrap();
+                std::fs::create_dir_all(self.root.join(".local/bin")).unwrap();
+                std::os::unix::fs::symlink(bundles.path(), self.root.join(".local/lib/torlek"))
+                    .unwrap();
+            }
+            self.bundles = Some(bundles);
+        }
+        let bundles = self.bundles.as_ref().expect("made above").path();
+        let prefix = bundles.join(format!("torlek-v{release}-linux-x86_64"));
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("share/torlek")).unwrap();
+        for (name, built) in [
+            ("torlek", programs().cockpit.clone()),
+            ("torlek-tui", programs().dir.join("torlek-tui")),
+        ] {
+            std::fs::hard_link(built, prefix.join("bin").join(name)).unwrap();
+        }
+        std::fs::write(
+            prefix.join("share/torlek/manifest.json"),
+            format!(r#"{{"version": "{release}", "platform": "linux-x86_64"}}"#),
+        )
+        .unwrap();
+        self.torlek = prefix.join("bin/torlek");
+        if is_readme_route {
+            let link = self.root.join(".local/bin/torlek");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&self.torlek, &link).unwrap();
+        }
+    }
+
+    /// A stand-in `curl` on the daemon's and the TUI's `PATH`: logs that it ran, then runs
+    /// `then` (shell). The release list never comes from the network.
+    pub fn stand_in_curl(&self, then: &str) {
+        let path = self.root.join("bin/curl");
+        let log = self.root.join("curl.runs");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho ran >>'{}'\n{then}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The stand-in `curl` answers a release list naming `releases`, newest first.
+    pub fn publish(&self, releases: &[&str]) {
+        let list: Vec<serde_json::Value> = releases
+            .iter()
+            .map(|release| {
+                serde_json::json!({
+                    "tag_name": format!("v{release}"),
+                    "draft": false,
+                    "body": format!("Notes of {release}."),
+                    "assets": [
+                        {"name": format!("torlek-v{release}-linux-x86_64.tar.gz")},
+                        {"name": "SHA256SUMS"},
+                    ],
+                })
+            })
+            .collect();
+        let fixture = self.root.join("releases.json");
+        std::fs::write(&fixture, serde_json::Value::Array(list).to_string()).unwrap();
+        self.stand_in_curl(&format!("cat '{}'", fixture.display()));
+    }
+
+    pub fn curl_ran(&self) -> bool {
+        self.root.join("curl.runs").exists()
+    }
+
+    /// The home's `update.json`, written as `torlek update` would leave it.
+    pub fn write_update_state(&self, state: &serde_json::Value) {
+        let directory = self.root.join("state/torlek-dev");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("update.json"), state.to_string()).unwrap();
+    }
+
+    /// Gives the owner's shell, which runs `torlek tui`, another `XDG_STATE_HOME` than the
+    /// daemon's service has.
+    pub fn owner_uses_state_home(&mut self, directory: &str) {
+        let state_home = self.root.join(directory);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state_home)
+            .expect("a second state home");
+        self.owner_state_home = Some(state_home);
+    }
+
+    /// The Torlek state directory of the owner's shell.
+    pub fn owner_state_dir(&self) -> PathBuf {
+        self.owner_state_home
+            .clone()
+            .unwrap_or_else(|| self.root.join("state"))
+            .join("torlek-dev")
+    }
+
+    /// A file that exists for as long as this home does.
+    pub fn home_marker(&self) -> PathBuf {
+        let marker = self.root.join("home.marker");
+        std::fs::write(&marker, "").unwrap();
+        marker
+    }
+
+    /// The command line of the program in the manager's column.
+    pub fn column_command_line(&self) -> String {
+        let output = self
+            .command(Path::new("tmux"))
+            .arg("-S")
+            .arg(self.daemon_tmux_socket())
+            .args(["list-panes", "-a", "-F", "#{pane_pid}"])
+            .output()
+            .expect("tmux runs");
+        let pids = String::from_utf8_lossy(&output.stdout).into_owned();
+        pids.lines()
+            .filter_map(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+            .map(|words| String::from_utf8_lossy(&words).replace('\0', " "))
+            .find(|command| command.contains("--column"))
+            .unwrap_or_else(|| panic!("no column among the panes: {pids}"))
+    }
+
     /// `cockpit tui` in the test's terminal, as the owner runs it, then waits for the list.
-    fn attach(&mut self) {
+    pub fn attach(&mut self) {
         let socket = self.root.join("terminal.sock");
         let config = self.root.join("terminal.conf");
         std::fs::write(&config, OUTER_CONFIG).unwrap();
@@ -481,6 +616,11 @@ impl Cockpit {
             command
         };
         let (columns, rows) = (COLUMNS.to_string(), ROWS.to_string());
+        let state_home = self
+            .owner_state_home
+            .clone()
+            .unwrap_or_else(|| self.root.join("state"));
+        let state_home = format!("XDG_STATE_HOME={}", state_home.display());
         // `cockpit tui` refuses to nest inside the terminal's own tmux, as it would for an
         // owner: their terminal is not a tmux pane.
         let new_session = [
@@ -498,7 +638,8 @@ impl Cockpit {
             "TMUX",
             "-u",
             "TMUX_PANE",
-            programs().cockpit.to_str().unwrap(),
+            &state_home,
+            self.torlek.to_str().unwrap(),
             "tui",
         ];
         let started = tmux(&new_session).output().expect("tmux runs");
@@ -1170,6 +1311,12 @@ pub fn session_ids(text: &str) -> Vec<String> {
 /// `s<2>`… in the order they first appear, the scratch home `<home>`.
 fn redacted(screen: &str, home: &Path) -> String {
     let mut text = screen.replace(home.to_str().unwrap(), "<home>");
+    // The release the version row names (#1497), its width kept as the ids below are.
+    let release = env!("CARGO_PKG_VERSION");
+    text = text.replace(
+        release,
+        &format!("{:<width$}", "<v>", width = release.len()),
+    );
     for (index, id) in session_ids(screen).iter().enumerate() {
         let placeholder = format!("s<{}>", index + 1);
         text = text.replace(id, &format!("{placeholder:<width$}", width = id.len()));

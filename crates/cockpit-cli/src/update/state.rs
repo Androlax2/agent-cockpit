@@ -50,17 +50,24 @@ impl UpdateState {
         self.automatic_checks && has_elapsed(self.last_attempt_at, now, CHECK_INTERVAL_SECONDS)
     }
 
-    /// The offer an automatic notice may name now: newer than `installed`, not skipped, not
-    /// postponed and not already announced within the last day.
-    pub(super) fn offer_to_announce(&self, installed: &Installed, now: i64) -> Option<&Offer> {
+    /// The offer the owner may be shown unasked: newer than `installed`, checks on, neither
+    /// skipped nor postponed. The TUI's marker stays for as long as this holds.
+    pub(super) fn offer_to_show(&self, installed: &Installed, now: i64) -> Option<&Offer> {
         if !self.automatic_checks {
             return None;
         }
         let offer = self.known_offer(installed)?;
         let is_skipped = self.skipped_version.as_ref() == Some(&offer.version);
         let is_postponed = self.postponed_until.is_some_and(|until| now < until);
+        (!is_skipped && !is_postponed).then_some(offer)
+    }
+
+    /// The offer an automatic notice may name now: one that may be shown and was not already
+    /// announced within the last day.
+    pub(super) fn offer_to_announce(&self, installed: &Installed, now: i64) -> Option<&Offer> {
         let was_announced_today = !has_elapsed(self.last_notified_at, now, CHECK_INTERVAL_SECONDS);
-        (!is_skipped && !is_postponed && !was_announced_today).then_some(offer)
+        self.offer_to_show(installed, now)
+            .filter(|_| !was_announced_today)
     }
 
     /// The cached offer while it is still newer than what is installed: updating by hand

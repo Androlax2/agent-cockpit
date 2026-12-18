@@ -318,6 +318,8 @@ async fn tui_opens_the_manager_with_the_tui_beside_cockpit_and_attaches_to_it() 
                 "dev".to_owned(),
                 "--state-dir".to_owned(),
                 path_text(&home.dir.path().join(".local/state/torlek-dev")),
+                "--torlek".to_owned(),
+                path_text(&cockpit),
             ],
             viewer: vec![tui, "--viewer".to_owned()],
             image_paste: vec![
@@ -328,6 +330,35 @@ async fn tui_opens_the_manager_with_the_tui_beside_cockpit_and_attaches_to_it() 
                 "paste-image".to_owned(),
             ],
         }
+    );
+}
+
+/// The column follows the README layout's link, so a later install is the one it asks (#1497).
+#[tokio::test]
+async fn tui_names_the_installed_link_to_the_column_when_it_reaches_this_torlek() {
+    let home = Home::new();
+    let socket = home.daemon_socket();
+    let cockpit = home.installed_cockpit(true);
+    let link = home.dir.path().join(".local/bin/torlek");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&cockpit, &link).unwrap();
+    let daemon = scripted_daemon(
+        &socket,
+        Outcome::Ok(Reply::Manager {
+            attach: vec!["/bin/echo".to_owned(), "attached".to_owned()],
+            created: true,
+        }),
+    );
+
+    let output = home.run(link.clone(), &["tui"]).await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let Command::ManagerOpen { column, .. } = daemon.await.unwrap() else {
+        panic!("tui asks the daemon for the manager");
+    };
+    assert_eq!(
+        column[column.len() - 2..],
+        ["--torlek".to_owned(), path_text(&link)]
     );
 }
 

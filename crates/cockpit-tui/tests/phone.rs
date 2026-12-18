@@ -652,3 +652,20 @@ fn the_projects_view_opened_on_the_phone_is_the_one_drawn() {
 
     assert!(shown.contains("/p/app"), "{shown}");
 }
+
+/// The bar over an open session is three rows, each with its own job: the version row (#1497)
+/// takes none of them.
+#[test]
+fn the_version_row_leaves_the_open_sessions_bar_whole() {
+    let now = Instant::now();
+    let mut app = phone_app(50, 3, now).with_release("0.1.0-alpha.9");
+    app.installed_answered(Err("cannot run torlek".to_owned()));
+    asking(&mut app, vec![run(1, OTHER, "make deploy")], now);
+    press(&mut app, &[Key::Tab], now);
+    opened(&mut app, now);
+
+    let rows = sized_screen(&app, now, 50, 3);
+
+    assert!(rows[0].contains(SESSION), "{rows:#?}");
+    assert!(rows[2].contains("waiting on you"), "{rows:#?}");
+}

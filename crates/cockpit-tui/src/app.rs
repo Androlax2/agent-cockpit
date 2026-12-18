@@ -5,7 +5,9 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use cockpit_protocol::{ChangeBatch, Command, ManagerPaneView, Reply, SessionStateView, ViewArea};
+use cockpit_protocol::{
+    ChangeBatch, Command, ErrorCode, ManagerPaneView, Reply, SessionStateView, ViewArea,
+};
 
 use crate::attention::StartSource;
 use crate::board::{Board, FeedError};
@@ -16,6 +18,7 @@ use crate::pane::{Pane, PaneOutcome};
 use crate::phone::{OpenOutcome, OpenSession};
 use crate::projects::{Projects, ProjectsOutcome};
 use crate::tasks::{TaskOutcome, Tasks};
+use crate::versions::Versions;
 use crate::workflows::{Workflows, WorkflowsOutcome};
 
 /// The log view keeps this many entries.
@@ -47,6 +50,8 @@ pub enum Focus {
 pub enum Overlay {
     Help,
     Log,
+    /// The versions in play and the newer release's notes (#1497).
+    Versions,
 }
 
 /// Where tmux's keys were before the pane took them for the column (#345): the TUI gives
@@ -137,6 +142,12 @@ pub struct App {
     /// A row per provider account read: its windows and the queue's pace (#412), timed when
     /// the answer came, a refresh ago at most; none since a refresh failed.
     pub(crate) quota_rows: Vec<String>,
+    /// The installed, running and newer releases (#1497).
+    pub(crate) versions: Versions,
+    /// Rows scrolled down the version details.
+    pub(crate) version_scroll: usize,
+    /// The owner asked to reopen the TUI on the installed release; the runtime takes it.
+    is_reopen_asked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +176,22 @@ impl App {
         self
     }
 
+    /// An app of the TUI release `release`, whose versions every screen shows (#1497).
+    pub fn with_release(mut self, release: &str) -> App {
+        self.versions = Versions::of_tui(release);
+        self
+    }
+
+    /// What the installed `torlek update status` printed, or why it could not answer.
+    pub fn installed_answered(&mut self, answer: Result<String, String>) {
+        self.versions.installed_answered(answer);
+    }
+
+    /// Whether the owner asked to reopen the TUI on the installed release, once.
+    pub fn take_reopen(&mut self) -> bool {
+        std::mem::take(&mut self.is_reopen_asked)
+    }
+
     /// Whether to ring the terminal bell now: a session newly finished, asks a question or
     /// waits for an approval, or failed or ended on its own, since the last call. Once for
     /// all that landed together, and never for the state the TUI started on. The cues are
@@ -179,6 +206,8 @@ impl App {
     /// feed (#199).
     pub fn refresh_commands() -> Vec<Command> {
         vec![
+            // First: of failures that come together, the status line names a later one.
+            Command::VersionReport,
             Command::ProjectList,
             Command::AgentReports,
             Command::ApprovalQueue,
@@ -231,6 +260,14 @@ impl App {
         Command::ManagerFit {
             session_open: self.phone_open.is_some(),
         }
+    }
+
+    /// The size above the version row, which the views are drawn in.
+    pub(crate) fn view_size(&self) -> Option<(u16, u16)> {
+        let (width, height) = self.screen?;
+        let rows = crate::render::version_rows(self, usize::from(width)).len();
+        let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        Some((width, height.saturating_sub(rows)))
     }
 
     /// The terminal's size, which the phone layout scrolls a card in.
@@ -331,6 +368,7 @@ impl App {
                 }
                 Key::Char('?') if overlay == Overlay::Log => self.open(Overlay::Help),
                 Key::Char('L') if overlay == Overlay::Help => self.open(Overlay::Log),
+                _ if overlay == Overlay::Versions => self.version_key(key),
                 _ => Step::used("unbound"),
             };
         }
@@ -484,6 +522,30 @@ impl App {
         self.list_key(key)
     }
 
+    /// In the version details: `j` and `k` scroll, `R` reopens a TUI older than installed.
+    fn version_key(&mut self, key: Key) -> Step {
+        match key {
+            Key::Char('j') | Key::Down => {
+                let last = self.view_size().map_or(0, |(width, height)| {
+                    let rows = crate::render::version_details(self, usize::from(width)).len();
+                    // The view's two border rows.
+                    rows.saturating_sub(usize::from(height.saturating_sub(2)))
+                });
+                self.version_scroll = (self.version_scroll + 1).min(last);
+                Step::used("versions-scroll")
+            }
+            Key::Char('k') | Key::Up => {
+                self.version_scroll = self.version_scroll.saturating_sub(1);
+                Step::used("versions-scroll")
+            }
+            Key::Char('R') if self.versions.is_tui_outdated() => {
+                self.is_reopen_asked = true;
+                Step::used("tui-reopen")
+            }
+            _ => Step::used("unbound"),
+        }
+    }
+
     /// On the phone, the card the keys decide scrolls with `j` and `k`, and its keys (`y`, `a`,
     /// `x`, `i` and `s`) wait until its end is on screen: nothing is decided on unseen text
     /// (#855).
@@ -509,7 +571,7 @@ impl App {
 
     /// The scroll that brings the card's last row to the screen's bottom.
     fn phone_scroll_end(&self) -> usize {
-        let Some((width, height)) = self.screen else {
+        let Some((width, height)) = self.view_size() else {
             return 0;
         };
         let rows = crate::phone::head_card_rows(self, usize::from(width));
@@ -518,7 +580,7 @@ impl App {
 
     /// Whether the card's end is on screen; unknown before the first draw, so not seen.
     fn is_phone_card_seen(&self) -> bool {
-        let Some((width, height)) = self.screen else {
+        let Some((width, height)) = self.view_size() else {
             return false;
         };
         let rows = crate::phone::head_card_rows(self, usize::from(width));
@@ -583,6 +645,10 @@ impl App {
                 self.bug_form = Some(BugForm::new());
                 Step::used("bug-report-form")
             }
+            Key::Char('V') => {
+                self.version_scroll = 0;
+                self.open(Overlay::Versions)
+            }
             Key::Char('F') => {
                 let (workflows, command) = Workflows::open();
                 self.workflows = Some(workflows);
@@ -618,6 +684,7 @@ impl App {
         Step::used(match overlay {
             Overlay::Help => "help",
             Overlay::Log => "log-view",
+            Overlay::Versions => "versions",
         })
     }
 
@@ -686,6 +753,13 @@ impl App {
         let reply = match answer {
             Ok(reply) => reply,
             Err(problem) => {
+                if *command == Command::VersionReport {
+                    // A daemon from before version reports still names its release.
+                    if problem.starts_with(ErrorCode::UnknownCommand.as_str()) {
+                        return Some(Command::InstructionCatalog);
+                    }
+                    self.versions.daemon_lost();
+                }
                 self.failed(command, problem, now);
                 return None;
             }
@@ -722,6 +796,9 @@ impl App {
             };
         }
         match reply {
+            Reply::VersionReport { report } => self.versions.daemon_reported(report),
+            // Asked only of a daemon older than version reports.
+            Reply::InstructionCatalog { version, .. } => self.versions.daemon_named(version),
             Reply::Workflows { .. } | Reply::Workflow { .. } | Reply::WorkflowPacket { .. } => {
                 // The answer to a workflow view closed since.
             }
