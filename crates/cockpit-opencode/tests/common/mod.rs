@@ -1,10 +1,16 @@
 //! An OpenCode adapter on fixed paths, the pinned events, and small process helpers.
 #![allow(dead_code, reason = "each test file uses part of these helpers")]
 
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use cockpit_opencode::{Bridge, CONFORMANCE_VERSION, CONFORMANCE_VERSION_TWO, OpenCode};
+
+/// A server password of this run alone, as a launch mints one.
+pub fn new_password() -> String {
+    RandomState::new().build_hasher().finish().to_string()
+}
 
 pub fn bridge() -> Bridge {
     Bridge {

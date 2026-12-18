@@ -5,7 +5,8 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::sync::{Arc, Mutex};
+use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use cockpit_opencode::server::REQUEST_DEADLINE;
@@ -16,7 +17,7 @@ use cockpit_provider_api::{
 };
 use std::path::Path;
 
-const PASSWORD: &str = "5f0c2d1e9a8b7c6d5e4f3a2b1c0d9e8f";
+static PASSWORD: LazyLock<String> = LazyLock::new(common::new_password);
 const SESSION: &str = "ses_1c4f2e8a3ffeJ7qkR2mWbXzD0v";
 
 #[derive(Debug, Clone)]
@@ -25,6 +26,17 @@ struct Received {
     path: String,
     authorization: Option<String>,
     body: String,
+}
+
+/// The header of the launch's user and password, encoded by coreutils and not by the adapter.
+fn authorization() -> String {
+    let output = Command::new("sh")
+        .args(["-c", r#"printf 'opencode:%s' "$1" | base64 -w0"#, "sh"])
+        .arg(PASSWORD.as_str())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    format!("Basic {}", String::from_utf8(output.stdout).unwrap())
 }
 
 /// One canned answer per request, in order: status, extra headers, body.
@@ -107,7 +119,7 @@ impl FakeServer {
         Server::new(
             cockpit_opencode::Generation::One,
             self.port,
-            PASSWORD.to_owned(),
+            PASSWORD.clone(),
         )
     }
 
@@ -139,10 +151,9 @@ fn every_request_carries_the_sessions_password() {
         (received.method.as_str(), received.path.as_str()),
         ("GET", "/global/health")
     );
-    // base64("opencode:5f0c2d1e9a8b7c6d5e4f3a2b1c0d9e8f")
     assert_eq!(
         received.authorization.as_deref(),
-        Some("Basic b3BlbmNvZGU6NWYwYzJkMWU5YThiN2M2ZDVlNGYzYTJiMWMwZDllOGY=")
+        Some(authorization().as_str())
     );
 }
 
@@ -354,7 +365,7 @@ fn an_unknown_model_has_no_variants_to_list() {
 /// Nothing reaches the server: the refusal comes before any connection.
 #[test]
 fn a_session_id_or_variant_that_could_leave_its_place_is_refused() {
-    let server = Server::new(cockpit_opencode::Generation::One, 1, PASSWORD.to_owned());
+    let server = Server::new(cockpit_opencode::Generation::One, 1, PASSWORD.clone());
     let escaping = ConversationId::new("ses_x/../../config").unwrap();
 
     assert!(server.deliver(&escaping, "hi", None).is_err());
@@ -377,7 +388,7 @@ fn a_server_that_never_answers_is_given_up_on_at_the_deadline() {
     let port = listener.local_addr().unwrap().port();
     let started = std::time::Instant::now();
 
-    let error = Server::new(cockpit_opencode::Generation::One, port, PASSWORD.to_owned())
+    let error = Server::new(cockpit_opencode::Generation::One, port, PASSWORD.clone())
         .invoke_command(&session(), "review", "", None, Duration::from_millis(300))
         .unwrap_err();
 
@@ -390,10 +401,10 @@ fn a_server_that_never_answers_is_given_up_on_at_the_deadline() {
 fn the_password_never_shows_in_debug_output() {
     let shown = format!(
         "{:?}",
-        Server::new(cockpit_opencode::Generation::One, 4096, PASSWORD.to_owned())
+        Server::new(cockpit_opencode::Generation::One, 4096, PASSWORD.clone())
     );
 
-    assert!(!shown.contains(PASSWORD), "{shown}");
+    assert!(!shown.contains(PASSWORD.as_str()), "{shown}");
 }
 
 struct NoSockets;
@@ -429,7 +440,7 @@ fn launch_for(fake: &FakeServer) -> LaunchCommand {
         .iter_mut()
         .find(|(key, _)| key == "OPENCODE_SERVER_PASSWORD")
         .unwrap()
-        .1 = PASSWORD.into();
+        .1 = PASSWORD.as_str().into();
     launch
 }
 
@@ -473,10 +484,9 @@ fn the_provider_delivers_literal_inbox_text_and_cancels_through_the_launch_serve
     assert!(
         requests
             .iter()
-            .all(|request| request.authorization.as_deref()
-                == Some("Basic b3BlbmNvZGU6NWYwYzJkMWU5YThiN2M2ZDVlNGYzYTJiMWMwZDllOGY="))
+            .all(|request| request.authorization.as_deref() == Some(authorization().as_str()))
     );
-    assert!(!format!("{:?}", target(Some(&launch))).contains(PASSWORD));
+    assert!(!format!("{:?}", target(Some(&launch))).contains(PASSWORD.as_str()));
 }
 
 #[test]
@@ -645,7 +655,7 @@ fn a_malformed_launch_never_supplies_a_delivery_endpoint() {
             .commands(&target(Some(&launch)))
             .unwrap_err();
         assert!(error.reason.contains("launch"));
-        assert!(!error.reason.contains(PASSWORD));
+        assert!(!error.reason.contains(PASSWORD.as_str()));
     }
     assert!(fake.received().is_empty());
 }
@@ -654,7 +664,7 @@ fn server_two(fake: &FakeServer) -> Server {
     Server::new(
         cockpit_opencode::Generation::Two,
         fake.port,
-        PASSWORD.to_owned(),
+        PASSWORD.clone(),
     )
 }
 

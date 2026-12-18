@@ -148,7 +148,7 @@ fn a_launched_server_answers_its_password_and_lists_commands() {
     );
 
     let version = wait_for_health(&server, Duration::from_secs(30));
-    let wrong = Server::new(generation, server.port(), "wrong".to_owned())
+    let wrong = Server::new(generation, server.port(), common::new_password())
         .health()
         .unwrap_err();
     // OpenCode 2 lists none until it has loaded the project.
