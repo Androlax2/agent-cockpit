@@ -203,7 +203,7 @@ fn the_brief_joins_the_system_prompt_of_the_agent_and_of_a_compaction() {
 
 /// An `opencode` a tool starts inherits the launch's variables, not its port.
 #[test]
-fn it_stays_silent_outside_its_launchs_server() {
+fn it_stays_silent_in_a_server_of_another_launch() {
     let started = [event(
         "session.execution.started",
         json!({ "sessionID": "ses_1" }),
