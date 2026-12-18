@@ -89,8 +89,12 @@ Elsewhere
   the key reaches the session. torlek doctor says whether both work.
   Detach from the manager with tmux's prefix, then d.";
 
-/// The version row (#1497), wrapped to the screen's width.
+/// The version row (#1497), wrapped to the screen's width. None above a session open on the
+/// phone: the column is then a three-row bar, and each row has its job (#855).
 pub(crate) fn version_rows(app: &App, width: usize) -> Vec<String> {
+    if app.phone_open.is_some() {
+        return Vec::new();
+    }
     app.versions
         .row()
         .map_or_else(Vec::new, |row| wrapped(&row, width, "  "))

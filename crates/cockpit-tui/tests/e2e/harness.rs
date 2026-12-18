@@ -212,6 +212,8 @@ pub struct Cockpit {
     terminal: Option<Terminal>,
     /// The `torlek` the owner runs `tui` with: the built one, or an installed bundle's.
     torlek: PathBuf,
+    /// `XDG_STATE_HOME` of the owner's shell, when it is not the daemon's.
+    owner_state_home: Option<PathBuf>,
     /// The installed bundles, under Cargo's target directory, where the programs can be
     /// hard-linked rather than copied into `/tmp`.
     bundles: Option<tempfile::TempDir>,
@@ -277,6 +279,7 @@ impl Cockpit {
             daemon: None,
             terminal: None,
             torlek: programs().cockpit.clone(),
+            owner_state_home: None,
             bundles: None,
             _dir: dir,
         };
@@ -559,6 +562,25 @@ impl Cockpit {
         std::fs::write(directory.join("update.json"), state.to_string()).unwrap();
     }
 
+    /// Gives the owner's shell, which runs `torlek tui`, another `XDG_STATE_HOME` than the
+    /// daemon's service has.
+    pub fn owner_uses_state_home(&mut self, directory: &str) {
+        let state_home = self.root.join(directory);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state_home)
+            .expect("a second state home");
+        self.owner_state_home = Some(state_home);
+    }
+
+    /// The Torlek state directory of the owner's shell.
+    pub fn owner_state_dir(&self) -> PathBuf {
+        self.owner_state_home
+            .clone()
+            .unwrap_or_else(|| self.root.join("state"))
+            .join("torlek-dev")
+    }
+
     /// A file that exists for as long as this home does.
     pub fn home_marker(&self) -> PathBuf {
         let marker = self.root.join("home.marker");
@@ -594,6 +616,11 @@ impl Cockpit {
             command
         };
         let (columns, rows) = (COLUMNS.to_string(), ROWS.to_string());
+        let state_home = self
+            .owner_state_home
+            .clone()
+            .unwrap_or_else(|| self.root.join("state"));
+        let state_home = format!("XDG_STATE_HOME={}", state_home.display());
         // `cockpit tui` refuses to nest inside the terminal's own tmux, as it would for an
         // owner: their terminal is not a tmux pane.
         let new_session = [
@@ -611,6 +638,7 @@ impl Cockpit {
             "TMUX",
             "-u",
             "TMUX_PANE",
+            &state_home,
             self.torlek.to_str().unwrap(),
             "tui",
         ];

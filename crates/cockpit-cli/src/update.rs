@@ -224,7 +224,8 @@ fn check(installation: &Installation, state: &mut UpdateState) -> Result<ExitCod
 /// fails or blocks beyond the check's timeout, once a day at most.
 pub(crate) fn notice_if_due() {
     let is_interactive = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
-    if !is_interactive || is_agent_session() {
+    // An agent session's tmux pane is a terminal too; updates are the owner's choice.
+    if !is_interactive || crate::agent::is_in_a_session() {
         return;
     }
     // A failed check must not interrupt the command it rode on: `torlek update` is where a
@@ -232,11 +233,6 @@ pub(crate) fn notice_if_due() {
     if let Ok(Some(notice)) = due_notice() {
         eprintln!("{notice}");
     }
-}
-
-/// An agent session's tmux pane is a terminal too; updates are the owner's choice.
-fn is_agent_session() -> bool {
-    std::env::var_os("TORLEK_SESSION").is_some()
 }
 
 /// `torlek update status`: the installed release, the newer one that may be shown, how this
@@ -266,7 +262,7 @@ fn status() -> Value {
     };
     status["installed"] = json!(installation.installed.version.to_string());
     status["route"] = json!(unsupported_route(&installation));
-    if is_agent_session() {
+    if crate::agent::is_in_a_session() {
         return status;
     }
     let now = now();
@@ -299,10 +295,10 @@ fn check_if_due(installation: &Installation, now: i64) -> Result<UpdateState, St
     state::save(&installation.state_path, &state)?;
     let found = fetch_release_list()
         .and_then(|release_list| release::latest_release(&release_list, &installation.installed));
+    // Read again: the owner may have said later, skip or checks off during the request.
+    state = state::load(&installation.state_path)?;
     // A failed check keeps the previous answer; the attempt is recorded all the same.
     if let Ok(latest) = found {
-        // Read again: the owner may have said later, skip or checks off during the request.
-        state = state::load(&installation.state_path)?;
         state.latest = match latest {
             Latest::Available(offer) => Some(offer),
             Latest::UpToDate | Latest::NoArchiveForPlatform(_) => None,

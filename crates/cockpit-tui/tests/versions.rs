@@ -407,3 +407,16 @@ fn a_daemon_that_stops_answering_is_no_longer_named_as_running() {
     let details = open_details(&mut app);
     assert!(details.contains("not answering"), "{details}");
 }
+
+#[test]
+fn the_daemon_is_named_beside_an_unknown_installed_release_when_it_differs() {
+    let mut app = App::new().with_release(NEW);
+    app.installed_answered(Err("unknown update argument status".to_owned()));
+    daemon_reports(&mut app, OLD, Vec::new());
+
+    assert!(
+        footer(&app).contains(&format!("daemon {OLD}")),
+        "{}",
+        footer(&app)
+    );
+}

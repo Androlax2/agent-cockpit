@@ -77,6 +77,24 @@ fn checks_off_marks_nothing() {
     assert_no_marker_with("automatic_checks", json!(false));
 }
 
+/// The column reads the `update.json` that the owner's `torlek update` writes, though the
+/// pane inherits the daemon's environment.
+#[test]
+fn the_owners_state_directory_holds_the_update_choices_the_column_reads() {
+    let mut cockpit = installed(true);
+    cockpit.owner_uses_state_home("shell-state");
+    let off = json!({"automatic_checks": false});
+    let directory = cockpit.owner_state_dir();
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("update.json"), off.to_string()).unwrap();
+    cockpit.attach();
+
+    let screen = cockpit.wait_for(&format!("torlek {RELEASE}"));
+
+    assert!(!screen.contains("available"), "{screen}");
+    assert!(!cockpit.curl_ran(), "{screen}");
+}
+
 #[test]
 fn another_installation_is_told_to_update_the_way_it_was_installed() {
     let mut cockpit = installed(false);

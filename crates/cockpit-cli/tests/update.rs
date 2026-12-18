@@ -771,3 +771,23 @@ fn a_choice_made_while_a_check_waits_for_the_network_is_kept() {
     assert_eq!(status["offer"], Value::Null);
     assert_eq!(setup.state()["automatic_checks"], false);
 }
+
+#[test]
+fn a_choice_made_while_a_check_that_then_fails_waits_is_kept() {
+    let setup = Setup::archive_install();
+    let mut state = cached_offer_state("0.1.0-alpha.4");
+    state["last_attempt_at"] = json!(now() - 2 * DAY);
+    setup.write_state(&state);
+    setup.stand_in(
+        "curl",
+        &format!(
+            "echo '{{\"automatic_checks\": false}}' >'{}'; exit 28",
+            setup.state_path().display()
+        ),
+    );
+
+    let printed = setup.torlek_on_terminal(&["doctor"], &[]);
+
+    assert!(!printed.contains("is available"), "{printed}");
+    assert_eq!(setup.state()["automatic_checks"], false);
+}

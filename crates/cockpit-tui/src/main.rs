@@ -153,7 +153,9 @@ fn column(settings: Column, state_dir: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot start the runtime: {error}"))?;
     let mut terminal = ratatui::init();
     let torlek = settings.torlek.clone();
-    let outcome = runtime.block_on(run(&mut terminal, settings));
+    // The base `torlek tui` resolved the profile's state directory from, in the owner's shell.
+    let state_home = state_dir.parent().map(Path::to_path_buf);
+    let outcome = runtime.block_on(run(&mut terminal, settings, state_home));
     ratatui::restore();
     let outcome = outcome.and_then(|Ended::Reopen| {
         tracing::info!("reopening on the installed release");
@@ -180,7 +182,11 @@ fn reopen(torlek: &Path) -> String {
     format!("cannot reopen: {}: {error}", installed.display())
 }
 
-async fn run(terminal: &mut ratatui::DefaultTerminal, settings: Column) -> Result<Ended, String> {
+async fn run(
+    terminal: &mut ratatui::DefaultTerminal,
+    settings: Column,
+    state_home: Option<PathBuf>,
+) -> Result<Ended, String> {
     let Column {
         socket,
         profile,
@@ -192,7 +198,14 @@ async fn run(terminal: &mut ratatui::DefaultTerminal, settings: Column) -> Resul
     std::thread::spawn(move || read_keys(&reader));
     let installed = inputs.clone();
     let installed_profile = profile.clone();
-    std::thread::spawn(move || poll_installed(&torlek, &installed_profile, &installed));
+    std::thread::spawn(move || {
+        poll_installed(
+            &torlek,
+            &installed_profile,
+            state_home.as_deref(),
+            &installed,
+        );
+    });
     let (requests, pending) = mpsc::unbounded_channel::<Sent>();
     let (feed_events, mut feed) = mpsc::channel::<FeedEvent>(1);
     tokio::spawn(follow_feed(socket.clone(), feed_events));
@@ -267,11 +280,17 @@ async fn run(terminal: &mut ratatui::DefaultTerminal, settings: Column) -> Resul
 
 /// Asks the installed `torlek` what is installed and what is newer, again at every refresh,
 /// on a thread of its own: the answer may wait 3 seconds for the release list, and neither
-/// drawing nor input waits with it (#1497).
-fn poll_installed(torlek: &Path, profile: &str, inputs: &mpsc::Sender<Input>) {
+/// drawing nor input waits with it (#1497). `state_home` makes it read the `update.json` the
+/// owner's `torlek update` writes: this pane has the daemon's environment, not their shell's.
+fn poll_installed(
+    torlek: &Path,
+    profile: &str,
+    state_home: Option<&Path>,
+    inputs: &mpsc::Sender<Input>,
+) {
     let mut logged_problem = None;
     loop {
-        let answer = installed_status(torlek, profile);
+        let answer = installed_status(torlek, profile, state_home);
         if let Err(problem) = &answer
             && logged_problem.as_ref() != Some(problem)
         {
@@ -285,10 +304,19 @@ fn poll_installed(torlek: &Path, profile: &str, inputs: &mpsc::Sender<Input>) {
     }
 }
 
-fn installed_status(torlek: &Path, profile: &str) -> Result<String, String> {
-    let output = std::process::Command::new(torlek)
+fn installed_status(
+    torlek: &Path,
+    profile: &str,
+    state_home: Option<&Path>,
+) -> Result<String, String> {
+    let mut command = std::process::Command::new(torlek);
+    command
         .args(["--profile", profile, "update", "status"])
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    if let Some(state_home) = state_home {
+        command.env("XDG_STATE_HOME", state_home);
+    }
+    let output = command
         .output()
         .map_err(|error| format!("cannot run {}: {error}", torlek.display()))?;
     if !output.status.success() {

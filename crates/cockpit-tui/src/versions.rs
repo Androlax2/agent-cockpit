@@ -158,7 +158,13 @@ impl Versions {
         match &self.installed {
             // Not answered yet: only this TUI's release is known.
             None => parts.push(format!("TUI {tui}")),
-            Some(Err(_)) => parts.push(format!("TUI {tui} · installed unknown")),
+            // An older release installed again cannot say which it is; the daemon still can.
+            Some(Err(_)) => {
+                parts.push(format!("TUI {tui} · installed unknown"));
+                if let Some(daemon) = self.daemon.as_ref().filter(|daemon| daemon.release != tui) {
+                    parts.push(format!("daemon {}", daemon.release));
+                }
+            }
             Some(Ok(installed)) if self.is_tui_outdated() || self.is_daemon_outdated() => {
                 let daemon = self
                     .daemon
