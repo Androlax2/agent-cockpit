@@ -2,12 +2,15 @@
 
 mod sign_in;
 
+mod config_two;
 pub mod events;
+mod generation;
 mod http;
 pub mod needs;
 mod probe;
 mod process;
 pub mod server;
+pub mod session;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -23,6 +26,7 @@ use cockpit_provider_api::{
     Probe, Provenance, Provider, ProviderError, ProviderName, TerminalInput,
 };
 
+pub use generation::{Generation, SUPPORTED_VERSIONS};
 pub use probe::probe;
 
 pub use server::{Invocation, NativeCommand, Server, ServerError};
@@ -35,8 +39,18 @@ pub const TESTED_VERSIONS: &str = include_str!("../tested-versions.txt");
 /// [`TESTED_VERSIONS`]. Not the version capabilities are tested on: any listed version is.
 pub const CONFORMANCE_VERSION: &str = "1.19.5";
 
-/// Every flag a launch may pass; the conformance test finds each in `opencode --help`.
+/// The OpenCode 2 version its recorded fixtures come from, kept on [`TESTED_VERSIONS`].
+pub const CONFORMANCE_VERSION_TWO: &str = "2.2.5";
+
+/// Every flag an OpenCode 1 launch may pass; the conformance test finds each in
+/// `opencode --help`.
 pub const LAUNCH_FLAGS: [&str; 4] = ["--port", "--hostname", "--session", "--prompt"];
+
+/// Every flag an OpenCode 2 launch may pass to its terminal UI, in `opencode --help`.
+pub const TUI_FLAGS_TWO: [&str; 4] = ["--server", "--standalone", "--session", "--prompt"];
+
+/// Every flag an OpenCode 2 launch passes to its server, in `opencode serve --help`.
+pub const SERVE_FLAGS_TWO: [&str; 3] = ["--stdio", "--hostname", "--port"];
 
 /// The only address a session's server listens on.
 pub const SERVER_HOSTNAME: &str = "127.0.0.1";
@@ -54,16 +68,23 @@ pub const OPENCODE_VARIABLES: [&str; 3] = [
     "OPENCODE_CONFIG_CONTENT",
 ];
 
+/// [`OPENCODE_VARIABLES`] for OpenCode 2, whose server has one fixed user,
+/// [`SERVER_USERNAME`].
+pub const OPENCODE_VARIABLES_TWO: [&str; 2] = ["OPENCODE_PASSWORD", "OPENCODE_CONFIG_CONTENT"];
+
 /// OpenCode's own compaction threshold, the `compaction.reserved` setting: the room kept free
 /// below the model's context window before compaction starts, as a token count (`20000`).
 /// The tested 1.19.5 reads this name (its `session/overflow.ts`); `compaction.buffer` is the
-/// 2.x configuration's name for it, which 1.19.5 does not read, so it is never written
-/// (#1107). The `"15%"` form came on 2026-10-30 (anomalyco/opencode#60647, after
+/// 2.x configuration's name for it ([`COMPACTION_BUFFER_SETTING`]), which 1.19.5 does not
+/// read (#1107). The `"15%"` form came on 2026-10-30 (anomalyco/opencode#60647, after
 /// 2.0.0) for `buffer`, and follows the tested version. The dotted name is in the program
 /// (its normaliser to the 2.x configuration), so the probe finds a version that has the
 /// setting (#783). A launch with a [`LaunchRequest::compaction_threshold`] sets it in
 /// `OPENCODE_CONFIG_CONTENT`.
 pub const COMPACTION_RESERVED_SETTING: &str = "compaction.reserved";
+
+/// [`COMPACTION_RESERVED_SETTING`] under its OpenCode 2 name.
+pub const COMPACTION_BUFFER_SETTING: &str = "compaction.buffer";
 
 /// The variables the plugin reads: the bridge program, the `cockpit` program it reports
 /// through, and the port of the server the plugin must run in.
@@ -77,9 +98,18 @@ pub const PLUGIN_VARIABLES: [&str; 3] = [
 /// with (#419).
 pub const MCP_SERVER_NAME: &str = "torlek";
 
-/// The plugin OpenCode loads in every launch with a bridge. The daemon writes it to the
-/// file [`Bridge::plugin`] names; [`Bridge::check`] refuses a file with other content.
+/// The plugin OpenCode 1 loads in every launch with a bridge.
 pub const PLUGIN_SOURCE: &str = include_str!("../plugin/cockpit-opencode-plugin.js");
+
+const PLUGIN_FILE: &str = "cockpit-opencode-plugin.js";
+
+/// The files of [`Bridge::plugin_dir`], by name. OpenCode 1 loads [`PLUGIN_SOURCE`] by its
+/// file; OpenCode 2 loads the folder through its `index.js`, which runs the same plugin. The
+/// daemon writes them; [`Bridge::check`] refuses other content.
+pub const PLUGIN_FILES: [(&str, &str); 2] = [
+    (PLUGIN_FILE, PLUGIN_SOURCE),
+    ("index.js", include_str!("../plugin/index.js")),
+];
 
 /// How long `opencode --version` may take at discovery.
 const VERSION_DEADLINE: Duration = Duration::from_secs(10);
@@ -95,18 +125,20 @@ pub fn bridge_version_line() -> String {
     format!("torlek-opencode-bridge {}", env!("CARGO_PKG_VERSION"))
 }
 
-/// What a launch ships into the sandbox: the plugin OpenCode loads, the bridge program it
-/// runs for each event it forwards, and the `cockpit` program the bridge reports through.
+/// What a launch ships into the sandbox: the folder of the plugin OpenCode loads
+/// ([`PLUGIN_FILES`]), the bridge program it runs for each event it forwards, which is also
+/// what an OpenCode 2 session runs in its terminal ([`session`]), and the `cockpit` program
+/// the bridge reports through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bridge {
-    pub plugin: PathBuf,
+    pub plugin_dir: PathBuf,
     pub bridge_program: PathBuf,
     pub cockpit_program: PathBuf,
 }
 
 impl Bridge {
-    /// Whether this bridge can run here: the three files exist, the plugin is this release's
-    /// [`PLUGIN_SOURCE`], `cockpit` has its execute bit, and the bridge runs and answers
+    /// Whether this bridge can run here: its files exist, the plugin is this release's
+    /// [`PLUGIN_FILES`], `cockpit` has its execute bit, and the bridge runs and answers
     /// [`BRIDGE_VERSION_FLAG`] with this release's [`bridge_version_line`]. The reason when
     /// not. Blocks up to 10 seconds.
     pub fn check(&self) -> Result<(), String> {
@@ -115,27 +147,29 @@ impl Bridge {
 
     /// [`Bridge::check`], giving up on the bridge after `deadline`.
     pub fn check_within(&self, deadline: Duration) -> Result<(), String> {
-        let missing: Vec<String> = [&self.plugin, &self.bridge_program, &self.cockpit_program]
-            .into_iter()
+        let plugin_files = PLUGIN_FILES.map(|(name, source)| (self.plugin_dir.join(name), source));
+        let missing: Vec<String> = plugin_files
+            .iter()
+            .map(|(file, _)| file)
+            .chain([&self.bridge_program, &self.cockpit_program])
             .filter(|file| !file.is_file())
             .map(|file| file.display().to_string())
             .collect();
         if !missing.is_empty() {
             return Err(format!("{} missing", missing.join(" and ")));
         }
-        if !self.plugin.is_absolute() {
+        if !self.plugin_dir.is_absolute() {
             return Err(format!(
                 "{} is not an absolute path, which OpenCode would resolve from the project",
-                self.plugin.display()
+                self.plugin_dir.display()
             ));
         }
-        let plugin = std::fs::read_to_string(&self.plugin)
-            .map_err(|error| format!("{}: {error}", self.plugin.display()))?;
-        if plugin != PLUGIN_SOURCE {
-            return Err(format!(
-                "{} is not this release's plugin",
-                self.plugin.display()
-            ));
+        for (file, source) in &plugin_files {
+            let written = std::fs::read_to_string(file)
+                .map_err(|error| format!("{}: {error}", file.display()))?;
+            if written != *source {
+                return Err(format!("{} is not this release's plugin", file.display()));
+            }
         }
         if !is_executable(&self.cockpit_program) {
             return Err(format!(
@@ -166,17 +200,16 @@ impl Bridge {
 /// (#787). `owner` is the value the owner already set, which this one replaces: its settings
 /// are kept. Refused when it is not a JSON object, a list or table Cockpit joins has another
 /// shape, or it already names a [`MCP_SERVER_NAME`] server, rather than dropping the owner's
-/// settings unseen.
+/// settings unseen. These are OpenCode 1's setting names; [`config_two`] has OpenCode 2's.
 fn inline_config(
+    generation: Generation,
     owner: Option<&OsStr>,
     bridge: Option<&Bridge>,
     instruction_skills: Option<&Path>,
     hidden_skills: &[String],
     compaction_threshold: Option<&str>,
 ) -> Result<String, ProviderError> {
-    let refused = |why: &str| ProviderError {
-        reason: format!("OPENCODE_CONFIG_CONTENT {why}, so Torlek's settings cannot join it"),
-    };
+    let refused = config_refusal;
     let mut config = match owner {
         None => serde_json::json!({}),
         Some(owner) => {
@@ -187,13 +220,24 @@ fn inline_config(
     let config_object = config
         .as_object_mut()
         .ok_or_else(|| refused("is not a JSON object"))?;
+    if generation == Generation::Two {
+        let buffer = compaction_threshold.map(compaction_tokens).transpose()?;
+        config_two::join(
+            config_object,
+            bridge,
+            instruction_skills,
+            hidden_skills,
+            buffer,
+        )?;
+        return Ok(config.to_string());
+    }
     if let Some(bridge) = bridge {
         let plugins = config_object
             .entry("plugin")
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
             .ok_or_else(|| refused("has a `plugin` that is not a list"))?;
-        plugins.push(bridge.plugin.to_string_lossy().into());
+        plugins.push(bridge.plugin_dir.join(PLUGIN_FILE).to_string_lossy().into());
         let servers = config_object
             .entry("mcp")
             .or_insert_with(|| serde_json::json!({}))
@@ -239,7 +283,7 @@ fn inline_config(
         }
     }
     if let Some(threshold) = compaction_threshold {
-        let reserved = compaction_reserved(threshold)?;
+        let reserved = compaction_tokens(threshold)?;
         config_object
             .entry("compaction")
             .or_insert_with(|| serde_json::json!({}))
@@ -250,10 +294,16 @@ fn inline_config(
     Ok(config.to_string())
 }
 
+fn config_refusal(why: &str) -> ProviderError {
+    ProviderError {
+        reason: format!("OPENCODE_CONFIG_CONTENT {why}, so Torlek's settings cannot join it"),
+    }
+}
+
 /// `threshold` as the JSON value of [`COMPACTION_RESERVED_SETTING`], in OpenCode's own words: a
 /// token count as a number (`20000`), the form every version with the setting takes. Anything
 /// else is refused before the launch, since OpenCode would refuse its whole configuration.
-fn compaction_reserved(threshold: &str) -> Result<serde_json::Value, ProviderError> {
+fn compaction_tokens(threshold: &str) -> Result<serde_json::Value, ProviderError> {
     let refused = || ProviderError {
         reason: format!(
             "compaction threshold {threshold:?} is not an OpenCode `{COMPACTION_RESERVED_SETTING}`: \
@@ -303,6 +353,10 @@ impl OpenCode {
         }
     }
 
+    fn generation(&self) -> Generation {
+        Generation::of(self.version.as_deref())
+    }
+
     /// What [`probe()`](fn@probe) found in the running version. On a tested version, or for another
     /// version than the one running, the probe changes nothing.
     pub fn with_probe(mut self, probe: Probe) -> OpenCode {
@@ -341,6 +395,7 @@ impl OpenCode {
         compaction_threshold: Option<&str>,
     ) -> Result<String, ProviderError> {
         inline_config(
+            self.generation(),
             owner,
             self.bridge.as_ref(),
             self.instruction_skills.as_deref(),
@@ -349,7 +404,8 @@ impl OpenCode {
         )
     }
 
-    /// The adapter for `program`, with the version it prints. Blocks up to 10 seconds.
+    /// The adapter for `program`, with the version it prints; refused, naming the version,
+    /// when it is not one of [`SUPPORTED_VERSIONS`]. Blocks up to 10 seconds.
     pub fn discover(program: &Path, bridge: Option<Bridge>) -> Result<OpenCode, DiscoveryError> {
         OpenCode::discover_within(program, bridge, VERSION_DEADLINE)
     }
@@ -375,6 +431,11 @@ impl OpenCode {
         }
         .filter(|word| is_dotted_version(word))
         .ok_or_else(|| failed(format!("`--version` printed {output:?}, not a version")))?;
+        if !generation::is_supported(version) {
+            return Err(failed(format!(
+                "OpenCode {version} is not supported; Torlek supports {SUPPORTED_VERSIONS}"
+            )));
+        }
         Ok(OpenCode::new(
             program.to_path_buf(),
             Some(version.to_owned()),
@@ -458,12 +519,35 @@ impl Provider for OpenCode {
     fn launch(&self, request: &LaunchRequest<'_>) -> Result<LaunchCommand, ProviderError> {
         request.require(&self.capabilities())?;
         let port = free_loopback_port()?;
-        let mut arguments: Vec<OsString> = vec![
+        let server_words: [OsString; 4] = [
             "--port".into(),
             port.to_string().into(),
             "--hostname".into(),
             SERVER_HOSTNAME.into(),
         ];
+        let (program, mut arguments, mut environment) = match (self.generation(), &self.bridge) {
+            (Generation::One, _) => (
+                self.program.clone(),
+                server_words.to_vec(),
+                vec![
+                    ("OPENCODE_SERVER_PASSWORD".into(), new_password()?.into()),
+                    ("OPENCODE_SERVER_USERNAME".into(), SERVER_USERNAME.into()),
+                ],
+            ),
+            (Generation::Two, Some(bridge)) => (
+                bridge.bridge_program.clone(),
+                session::arguments(&self.program, request.session_dir, server_words),
+                vec![("OPENCODE_PASSWORD".into(), new_password()?.into())],
+            ),
+            // OpenCode 2's own private server, on a port and password only it knows: without
+            // the bridge nothing here talks to it. Without the flag it would join the
+            // background service every other OpenCode shares.
+            (Generation::Two, None) => (
+                self.program.clone(),
+                vec!["--standalone".into()],
+                Vec::new(),
+            ),
+        };
         // OpenCode names a new session only when its first prompt is submitted, so the
         // bridge's first report names it (cockpit-sessions follows it).
         let conversation = match request.conversation {
@@ -480,10 +564,6 @@ impl Provider for OpenCode {
             prompt.push(message);
             arguments.push(prompt);
         }
-        let mut environment: Vec<(OsString, OsString)> = vec![
-            ("OPENCODE_SERVER_PASSWORD".into(), new_password()?.into()),
-            ("OPENCODE_SERVER_USERNAME".into(), SERVER_USERNAME.into()),
-        ];
         // Only with the bridge, like `cockpit mcp` (#419), or a chosen compaction threshold
         // (#783): a launch with neither leaves the owner's inline configuration as it is, so a
         // shape Cockpit cannot join never stops it.
@@ -507,7 +587,7 @@ impl Provider for OpenCode {
             ]);
         }
         Ok(LaunchCommand {
-            program: self.program.clone(),
+            program,
             arguments,
             environment,
             conversation,

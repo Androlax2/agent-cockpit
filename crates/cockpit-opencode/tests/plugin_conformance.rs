@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use cockpit_opencode::{Bridge, CONFORMANCE_VERSION, OpenCode, PLUGIN_SOURCE};
+use cockpit_opencode::{Bridge, CONFORMANCE_VERSION, OpenCode, PLUGIN_FILES};
 use cockpit_provider_api::{Conversation, LaunchRequest, Provider};
 use serde_json::json;
 
@@ -45,8 +45,11 @@ fn the_native_plugin_captures_tool_permission_and_aborted_turns() {
     );
     let work = root.join("work");
     std::fs::create_dir(&work).unwrap();
-    let plugin = root.join("cockpit plugin.mjs");
-    std::fs::write(&plugin, PLUGIN_SOURCE).unwrap();
+    let plugin_dir = root.join("cockpit plugin");
+    std::fs::create_dir(&plugin_dir).unwrap();
+    for (name, source) in PLUGIN_FILES {
+        std::fs::write(plugin_dir.join(name), source).unwrap();
+    }
     let script = root.join("native_plugin.py");
     std::fs::write(&script, include_str!("common/native_plugin.py")).unwrap();
     let recorder = root.join("record-bridge");
@@ -59,7 +62,7 @@ fn the_native_plugin_captures_tool_permission_and_aborted_turns() {
         program,
         Some(CONFORMANCE_VERSION.to_owned()),
         Some(Bridge {
-            plugin,
+            plugin_dir,
             bridge_program: recorder,
             cockpit_program: cockpit,
         }),

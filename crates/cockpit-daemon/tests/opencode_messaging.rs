@@ -19,7 +19,7 @@ fn provider(program: PathBuf) -> Arc<OpenCode> {
         program,
         Some(CONFORMANCE_VERSION.into()),
         Some(Bridge {
-            plugin: "/unused-plugin".into(),
+            plugin_dir: "/unused-plugin".into(),
             bridge_program: "/unused-bridge".into(),
             cockpit_program: "/unused-cli".into(),
         }),

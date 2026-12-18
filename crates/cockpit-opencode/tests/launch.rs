@@ -4,7 +4,7 @@
 mod common;
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cockpit_opencode::{OpenCode, PLUGIN_VARIABLES, SERVER_HOSTNAME, SERVER_USERNAME, Server};
 use cockpit_provider_api::{Conversation, ConversationId, LaunchRequest, Provider};
@@ -28,6 +28,10 @@ fn words(arguments: &[OsString]) -> Vec<String> {
         .iter()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect()
+}
+
+fn plugin_file(bridge: &cockpit_opencode::Bridge) -> PathBuf {
+    bridge.plugin_dir.join("cockpit-opencode-plugin.js")
 }
 
 #[test]
@@ -85,6 +89,7 @@ fn the_server_is_read_back_from_its_launch() {
     assert_eq!(
         Server::from_launch(&launch),
         Some(Server::new(
+            cockpit_opencode::Generation::One,
             port,
             common::variable(&launch, "OPENCODE_SERVER_PASSWORD")
                 .unwrap()
@@ -146,10 +151,7 @@ fn a_launch_with_the_bridge_loads_the_plugin_into_its_own_server() {
             .unwrap();
     let bridge = common::bridge();
 
-    assert_eq!(
-        config["plugin"],
-        serde_json::json!([bridge.plugin.to_str().unwrap()])
-    );
+    assert_eq!(config["plugin"], serde_json::json!([plugin_file(&bridge)]));
     let [bridge_variable, cockpit_variable, port_variable] = PLUGIN_VARIABLES;
     assert_eq!(
         common::variable(&launch, bridge_variable),
@@ -181,7 +183,7 @@ fn the_owners_inline_config_is_kept_and_the_plugin_joins_its_plugins() {
         config,
         serde_json::json!({
             "model": "anthropic/claude-sonnet-5-5",
-            "plugin": ["their-plugin", bridge.plugin.to_str().unwrap()],
+            "plugin": ["their-plugin", plugin_file(&bridge)],
             "mcp": { "torlek": { "type": "local", "command": ["/opt/cockpit/bin/cockpit", "mcp"] } },
         })
     );

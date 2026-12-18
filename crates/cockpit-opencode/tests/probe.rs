@@ -8,7 +8,7 @@ use cockpit_opencode::{
 };
 use cockpit_provider_api::{Availability, Capability, Provider};
 
-const NEW_VERSION: &str = "9.9.9";
+const NEW_VERSION: &str = "1.99.0";
 
 /// An `opencode` whose `--help` (on standard error, as OpenCode prints it) documents
 /// `LAUNCH_FLAGS` less `without_flags`, and whose file holds `OPENCODE_VARIABLES` and the
@@ -127,7 +127,7 @@ fn a_harness_without_the_compaction_reserved_setting_refuses_a_threshold_naming_
     assert_eq!(
         refusal.reason,
         "it does not report the `compaction-threshold` capability: setting \
-         `compaction.reserved` in the opencode program is missing in 9.9.9"
+         `compaction.reserved` in the opencode program is missing in 1.99.0"
     );
 }
 
@@ -136,4 +136,51 @@ fn a_harness_that_cannot_be_asked_is_an_error_not_a_failed_probe() {
     let error = probe(std::path::Path::new("/nonexistent/opencode"), NEW_VERSION).unwrap_err();
 
     assert!(error.reason.contains("/nonexistent/opencode"), "{error}");
+}
+
+/// A 2.x whose help is what OpenCode 2.2.5 printed, less the lines holding `without`.
+fn fake_opencode_two(dir: &std::path::Path, without: &str) -> std::path::PathBuf {
+    for name in ["help.txt", "serve-help.txt"] {
+        let help = common::fixture_two(name);
+        let kept: Vec<&str> = help
+            .lines()
+            .filter(|line| without.is_empty() || !line.contains(without))
+            .collect();
+        std::fs::write(dir.join(name), kept.join("\n")).unwrap();
+    }
+    common::script(
+        dir,
+        "opencode",
+        &format!(
+            "cd '{}'\n[ \"$1\" = serve ] && cat serve-help.txt || cat help.txt\n\
+             # OPENCODE_PASSWORD OPENCODE_CONFIG_CONTENT compaction.buffer",
+            dir.display()
+        ),
+    )
+}
+
+#[test]
+fn opencode_2s_help_has_every_requirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = fake_opencode_two(dir.path(), "");
+
+    let found = probe(&program, "2.3.0").unwrap();
+
+    assert!(found.is_clean(), "{}", found.summary());
+}
+
+#[test]
+fn a_flag_opencode_2s_server_lost_is_named_with_its_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = fake_opencode_two(dir.path(), "--stdio");
+
+    let found = probe(&program, "2.3.0").unwrap();
+
+    assert!(
+        found
+            .summary()
+            .contains("flag --stdio in `opencode serve --help`"),
+        "{}",
+        found.summary()
+    );
 }

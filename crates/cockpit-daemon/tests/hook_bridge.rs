@@ -49,14 +49,13 @@ async fn the_opencode_plugin_the_daemon_writes_is_this_releases() {
     let home = Home::new();
     let _daemon = home.start();
 
-    let plugin = home
-        .state_dir()
-        .join("opencode-plugin/cockpit-opencode-plugin.js");
-
-    assert_eq!(
-        std::fs::read_to_string(&plugin).unwrap(),
-        cockpit_opencode::PLUGIN_SOURCE
-    );
+    let plugin_dir = home.state_dir().join("opencode-plugin");
+    for (name, source) in cockpit_opencode::PLUGIN_FILES {
+        assert_eq!(
+            std::fs::read_to_string(plugin_dir.join(name)).unwrap(),
+            source
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

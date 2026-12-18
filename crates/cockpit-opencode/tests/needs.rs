@@ -36,6 +36,7 @@ fn it_names_its_credential_files_variables_and_hosts() {
         [
             "~/.local/share/opencode/auth.json",
             "~/.local/share/opencode/account.json",
+            "~/.local/share/opencode/opencode.db",
             "~/.config/github-copilot",
         ]
     );

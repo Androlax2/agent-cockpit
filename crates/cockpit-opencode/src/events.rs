@@ -1,7 +1,8 @@
 //! OpenCode's bus events: normalized into the provider contract's vocabulary, and the
 //! agent-channel report the in-sandbox bridge (`cockpit-opencode-bridge`) sends for each.
 //! The plugin (`plugin/cockpit-opencode-plugin.js`) hands the bridge one event at a time, as
-//! its `event` hook receives it: `{"id", "type", "properties"}`.
+//! its `event` hook receives it: `{"id", "type", "properties"}`, or `data` in place of
+//! `properties` from OpenCode 2.
 
 use std::fmt;
 
@@ -12,7 +13,7 @@ use cockpit_provider_api::{
 
 /// The event types the plugin forwards, each only in the forms [`normalize`] maps to an
 /// activity; the plugin's own `FORWARDED` list must match (a test compares them).
-pub const FORWARDED_EVENTS: [&str; 9] = [
+pub const FORWARDED_EVENTS: [&str; 16] = [
     "session.created",
     "session.status",
     "permission.asked",
@@ -22,6 +23,13 @@ pub const FORWARDED_EVENTS: [&str; 9] = [
     "session.compaction.started",
     "session.compaction.ended",
     "session.compaction.failed",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.tool.success",
+    "session.tool.failed",
+    "form.created",
 ];
 
 /// Assistant `finish` reasons after which OpenCode's loop goes on: the turn is not over.
@@ -76,9 +84,13 @@ pub fn normalize(event: &str) -> Result<ProviderEvent, EventError> {
     };
     let kind = match name {
         // A subagent's session has a parent; its events are not this conversation's.
-        "session.created" if text("/info/parentID").is_none() => EventKind::Started {
-            conversation: text("/info/id").and_then(|id| ConversationId::new(id).ok()),
-        },
+        "session.created" if text("/info/parentID").or(text("/parentID")).is_none() => {
+            EventKind::Started {
+                conversation: text("/info/id")
+                    .or(text("/sessionID"))
+                    .and_then(|id| ConversationId::new(id).ok()),
+            }
+        }
         "session.status" => match text("/status/type") {
             Some("busy") => EventKind::PromptSubmitted,
             Some("idle") => EventKind::Idle,
@@ -86,9 +98,10 @@ pub fn normalize(event: &str) -> Result<ProviderEvent, EventError> {
             _ => EventKind::Unknown,
         },
         "permission.asked" => EventKind::NeedsYou {
-            question: text("/permission").map(|permission| {
+            question: text("/permission").or(text("/action")).map(|permission| {
                 let patterns: Vec<&str> = properties
                     .get("patterns")
+                    .or_else(|| properties.get("resources"))
                     .and_then(serde_json::Value::as_array)
                     .map(|patterns| {
                         patterns
@@ -109,6 +122,30 @@ pub fn normalize(event: &str) -> Result<ProviderEvent, EventError> {
         },
         "question.asked" => EventKind::NeedsYou {
             question: text("/questions/0/question").map(str::to_owned),
+        },
+        // OpenCode 2 asks its questions in a form, as it does an MCP server's.
+        "form.created" => EventKind::NeedsYou {
+            question: text("/form/fields/0/description")
+                .or(text("/form/fields/0/title"))
+                .or(text("/form/title"))
+                .map(str::to_owned),
+        },
+        "session.execution.started" => EventKind::PromptSubmitted,
+        "session.execution.succeeded" => EventKind::TurnEnded {
+            outcome: TurnOutcome::Completed,
+        },
+        "session.execution.failed" => EventKind::TurnEnded {
+            outcome: TurnOutcome::Failed {
+                reason: text("/error/type").map(str::to_owned),
+            },
+        },
+        // As for an aborted message: an interrupted turn did not fail.
+        "session.execution.interrupted" => EventKind::Idle,
+        "session.tool.success" | "session.tool.failed" => match text("/name") {
+            Some(tool) => EventKind::ToolUsed {
+                tool: tool.to_owned(),
+            },
+            None => EventKind::Unknown,
         },
         "message.part.updated" => match (text("/part/type"), text("/part/state/status")) {
             (Some("tool"), Some("completed" | "error")) => match text("/part/tool") {
@@ -239,13 +276,14 @@ pub fn report_arguments(event: &ProviderEvent) -> Option<Vec<String>> {
 
 /// The harness's context at a turn's end: the last model call's input, cache read and cache
 /// write tokens of the assistant message that ended it (report 686's formula, as for a
-/// compaction). OpenCode names no window there. All zero means the provider reported no
+/// compaction), which the plugin adds to the end of an OpenCode 2 turn. OpenCode names no window there. All zero means the provider reported no
 /// usage, which is not a context of zero tokens.
 fn turn_context(raw: &str) -> Option<ContextUsage> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let tokens = value
         .pointer("/properties/info/tokens")
         .or_else(|| value.pointer("/data/info/tokens"))
+        .or_else(|| value.pointer("/data/tokens"))
         .filter(|tokens| tokens.is_object())?;
     let input = tokens.get("input").and_then(serde_json::Value::as_u64)?;
     let total: u64 = input
@@ -273,9 +311,12 @@ pub fn bridge_arguments(event: &ProviderEvent) -> Option<Vec<String>> {
             value
                 .pointer("/properties/sessionID")
                 .or_else(|| value.pointer("/data/sessionID"))
+                .or_else(|| value.pointer("/data/form/sessionID"))
         })
         .and_then(serde_json::Value::as_str)
-        .and_then(|id| ConversationId::new(id).ok());
+        .and_then(|id| ConversationId::new(id).ok())
+        // The form of an MCP server belongs to `global`, which is no conversation.
+        .filter(|id| crate::server::session_id(id).is_ok());
     if let Some(conversation) = conversation {
         arguments.extend([
             "--conversation".to_owned(),

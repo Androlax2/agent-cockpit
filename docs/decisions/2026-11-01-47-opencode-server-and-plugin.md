@@ -1,5 +1,7 @@
 # Each OpenCode session runs its own password-protected server, and a plugin reports its events
 
+Status: partly superseded by `2026-12-18-1492-opencode-2.md`: it holds for OpenCode 1, and its security limits for both
+
 Issue #47. Decided by the worker, from OpenCode 1.19.5's source and documentation.
 
 - **One server per session, launched with the TUI.** `opencode --port <free loopback port>

@@ -23,11 +23,12 @@ pub const WRITE: [&str; 6] = [
     "~/.local/state/opencode",
 ];
 
-/// Where OpenCode stores sign-ins: its providers' keys and logins, its accounts, and the
-/// GitHub Copilot sign-in it reads.
-pub const CREDENTIAL_FILES: [&str; 3] = [
+/// Where OpenCode stores sign-ins: its providers' keys and logins, its accounts, OpenCode 2's
+/// database, which holds both, and the GitHub Copilot sign-in it reads.
+pub const CREDENTIAL_FILES: [&str; 4] = [
     "~/.local/share/opencode/auth.json",
     "~/.local/share/opencode/account.json",
+    "~/.local/share/opencode/opencode.db",
     "~/.config/github-copilot",
 ];
 

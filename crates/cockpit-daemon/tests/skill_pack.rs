@@ -116,7 +116,7 @@ impl Home {
             "/usr/bin/opencode".into(),
             None,
             Some(cockpit_opencode::Bridge {
-                plugin: "/opt/torlek/plugin.js".into(),
+                plugin_dir: "/opt/torlek/opencode-plugin".into(),
                 bridge_program: "/opt/torlek/bin/bridge".into(),
                 cockpit_program: "/opt/torlek/bin/torlek".into(),
             }),
@@ -558,7 +558,7 @@ async fn opencode_would_list_a_user_invoked_skill_without_the_denial() {
         "/usr/bin/opencode".into(),
         None,
         Some(cockpit_opencode::Bridge {
-            plugin: "/opt/torlek/plugin.js".into(),
+            plugin_dir: "/opt/torlek/opencode-plugin".into(),
             bridge_program: "/opt/torlek/bin/bridge".into(),
             cockpit_program: "/opt/torlek/bin/torlek".into(),
         }),

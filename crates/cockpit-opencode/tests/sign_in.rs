@@ -34,6 +34,57 @@ fn documented_sign_in_answers_are_reported_without_account_details() {
     assert_eq!(answer.status, SignInStatus::SignedIn);
 }
 
+/// The answers OpenCode 2.2.5 gave in an isolated home, with no credential and with a
+/// placeholder API key; the saved credential's shape is from its source.
+fn probe_two(body: &str) -> cockpit_provider_api::SignIn {
+    let dir = tempfile::tempdir().unwrap();
+    // Without `--standalone` OpenCode 2 starts the background service every session shares.
+    let guard = "[ \"$*\" = 'auth list --standalone --format json' ] || exit 99";
+    let program = common::script(dir.path(), "agent", &format!("{guard}\n{body}"));
+    OpenCode::new(program, Some("2.2.5".to_owned()), None).sign_in()
+}
+
+#[test]
+fn opencode_2_is_signed_in_with_a_saved_credential_or_an_environment_key() {
+    for connection in [
+        r#"{"type":"env","name":"OPENAI_API_KEY"}"#,
+        r#"{"type":"credential","id":"crd_private","label":"private"}"#,
+    ] {
+        let answer = probe_two(&format!(
+            r#"echo '[{{"id":"openai","name":"OpenAI","connections":[{connection}]}}]'"#
+        ));
+
+        assert_eq!(answer.status, SignInStatus::SignedIn);
+        assert!(!format!("{answer:?}").contains("private"));
+    }
+}
+
+#[test]
+fn opencode_2_without_a_connection_is_not_signed_in() {
+    let answer = probe_two("echo '[]'");
+
+    assert!(
+        matches!(answer.status, SignInStatus::NotSignedIn { .. }),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn an_opencode_2_answer_of_another_shape_is_unknown() {
+    for body in [
+        "echo 'No authenticated integrations'",
+        "echo '{}'",
+        "echo '[{}]'",
+    ] {
+        let answer = probe_two(body);
+
+        assert!(
+            matches!(answer.status, SignInStatus::Unknown { .. }),
+            "{answer:?} for {body}"
+        );
+    }
+}
+
 #[test]
 fn errors_and_unrecognized_output_are_unknown_and_never_echoed() {
     for body in [
@@ -97,7 +148,7 @@ fn only_a_measured_sign_in_version_is_tested() {
         pinned.provenance,
         cockpit_provider_api::Provenance::Discovered
     );
-    let unmeasured = OpenCode::new(program, Some("999.0.0".to_owned()), None).sign_in();
+    let unmeasured = OpenCode::new(program, Some("1.999.0".to_owned()), None).sign_in();
     assert_eq!(
         unmeasured.provenance,
         cockpit_provider_api::Provenance::Discovered

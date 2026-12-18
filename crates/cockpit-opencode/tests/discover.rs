@@ -41,11 +41,42 @@ fn a_leading_v_is_not_part_of_the_version() {
 #[test]
 fn a_leading_program_name_is_not_part_of_the_version() {
     let dir = tempfile::tempdir().unwrap();
-    let program = common::script(dir.path(), "opencode", "echo 'OpenCode v2.1.4'");
+    let program = common::script(dir.path(), "opencode", "echo 'OpenCode v2.2.5'");
 
     let opencode = OpenCode::discover(&program, None).unwrap();
 
-    assert_eq!(opencode.version(), Some("2.1.4"));
+    assert_eq!(opencode.version(), Some("2.2.5"));
+}
+
+/// #1492: by its version, not as the list of flags it lacks.
+#[test]
+fn an_unsupported_version_is_refused_by_name_with_the_supported_range() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in ["1.18.9", "2.0.0", "2.1.4", "3.0.0"] {
+        let program = common::script(dir.path(), "opencode", &format!("echo {version}"));
+
+        let error = OpenCode::discover(&program, None).unwrap_err();
+
+        assert_eq!(
+            error.reason,
+            format!(
+                "OpenCode {version} is not supported; Torlek supports 1.19 and later 1.x, \
+                 2.2 and later 2.x"
+            )
+        );
+    }
+}
+
+#[test]
+fn later_minor_versions_of_both_generations_are_discovered() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in ["1.20.0", "2.2.0", "2.3.1"] {
+        let program = common::script(dir.path(), "opencode", &format!("echo {version}"));
+
+        let opencode = OpenCode::discover(&program, None).unwrap();
+
+        assert_eq!(opencode.version(), Some(version));
+    }
 }
 
 #[test]

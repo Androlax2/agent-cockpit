@@ -13,6 +13,10 @@
 // starts inherits the environment, but not the port (TORLEK_OPENCODE_PORT).
 import { spawn } from "node:child_process"
 
+// OpenCode 2 runs it through index.js, beside this file. Its events have other names, and
+// what OpenCode 1 puts in one event is spread over several: `complete` adds to the end of a
+// tool or a turn what it lacks.
+
 // Must match events::FORWARDED_EVENTS.
 const FORWARDED = [
   "session.created",
@@ -24,7 +28,16 @@ const FORWARDED = [
   "session.compaction.started",
   "session.compaction.ended",
   "session.compaction.failed",
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.tool.success",
+  "session.tool.failed",
+  "form.created",
 ]
+
+const DIALOGS = ["permission.asked", "question.asked", "form.created"]
 
 // How long `cockpit brief` may take before the prompt goes without it.
 const BRIEF_DEADLINE_MS = 10000
@@ -56,17 +69,48 @@ export const CockpitBridge = async ({ serverUrl }) => {
   }
   // Assistant messages whose end was forwarded: OpenCode updates a message after it ends.
   const ended = new Set()
+  // OpenCode 2: the name of each tool call under way, and the tokens of each session's last
+  // model call.
+  const toolNames = new Map()
+  const lastTokens = new Map()
+  const take = (map, key) => {
+    const value = map.get(key)
+    map.delete(key)
+    return value
+  }
+  const complete = (type, properties) => {
+    switch (type) {
+      case "session.tool.input.started":
+        toolNames.set(properties.id, properties.name)
+        break
+      case "session.tool.success":
+      case "session.tool.failed":
+        properties.name = take(toolNames, properties.id)
+        break
+      case "session.step.ended":
+        lastTokens.set(properties.sessionID, properties.tokens)
+        break
+      case "session.execution.succeeded":
+      case "session.execution.failed":
+        properties.tokens = take(lastTokens, properties.sessionID)
+        break
+    }
+  }
+  // A form names its session inside itself.
+  const sessionOf = (properties) => properties?.sessionID ?? properties?.form?.sessionID
   let queue = Promise.resolve()
 
   const isForwarded = (event) => {
     // OpenCode 2 names an event's fields `data`, OpenCode 1 `properties`.
     const properties = event?.properties ?? event?.data ?? {}
+    complete(event?.type, properties)
     if (!FORWARDED.includes(event?.type)) return false
-    if (event.type === "session.created" && properties.info?.parentID) {
-      roots.set(properties.info.id, properties.info.parentID)
+    const parentID = properties.info?.parentID ?? properties.parentID
+    if (event.type === "session.created" && parentID) {
+      roots.set(properties.info?.id ?? properties.sessionID, parentID)
       return false
     }
-    if (roots.has(properties.sessionID)) return ["permission.asked", "question.asked"].includes(event.type)
+    if (roots.has(sessionOf(properties))) return DIALOGS.includes(event.type)
     switch (event.type) {
       case "session.status":
         return ["busy", "idle"].includes(properties.status?.type)
@@ -144,7 +188,7 @@ export const CockpitBridge = async ({ serverUrl }) => {
       // The conversation's context starts again: its step may have moved since the last read.
       if (event.type === "session.compaction.ended") brief = undefined
       const body = event.properties ?? event.data
-      const sessionID = body?.sessionID
+      const sessionID = sessionOf(body)
       const forwarded = roots.has(sessionID)
         ? { ...event, properties: { ...body, sessionID: rootOf(sessionID) } }
         : event
