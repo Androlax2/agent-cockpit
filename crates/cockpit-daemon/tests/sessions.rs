@@ -1919,6 +1919,29 @@ async fn an_interrupted_restart_restored_while_the_provider_withholds_resume_is_
     home.still_logged(1).await;
 }
 
+/// #1491: a conversation the owner's new sandbox setting cannot reach would never wake, so
+/// the interrupted restart fails as before instead of waiting asleep.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_restart_restored_without_resume_after_a_sandbox_change_is_left_failed() {
+    let home = Home::new();
+    let daemon = home.start(BASELINE, settings()).await;
+    let client = connect(&daemon).await;
+    let root = home.project(&client).await;
+    let started = new_session(&client, &root, None).await;
+    home.launches(1).await;
+    drop(client);
+    home.leave_stopping(&started.id, "restart").await;
+    home.stop(daemon);
+    let mut sandboxed = settings();
+    sandboxed.owner.sandbox = cockpit_config::AgentSandbox::Required;
+
+    let daemon = home.start(WITHHOLDING_RESUME, sandboxed).await;
+
+    let client = connect(&daemon).await;
+    let failed = sessions(&client, false).await;
+    assert_eq!(failed[0].state, SessionStateView::Failed, "{failed:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_interrupted_by_a_daemon_crash_is_finished_on_start() {
     let home = Home::new();

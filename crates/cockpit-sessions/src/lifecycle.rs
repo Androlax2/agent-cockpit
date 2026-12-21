@@ -1055,13 +1055,20 @@ impl Sessions {
             return Ok(Restored::StopFinished(id, stopped.state));
         }
         if let Some(reason) = self.restore_deferral(&stopped) {
-            return match self.defer_restore(&stopped, reason).await {
-                Err(error) if !error.is_database() => {
-                    self.fail_restore(&stopped, format!("restore failed: {error}"))
-                        .await
+            // A sandbox change could never be woken, so it fails below, as in `restore_one`.
+            match self.refuse_sandbox_change(&stopped, "restart").await {
+                Ok(()) => {
+                    return match self.defer_restore(&stopped, reason).await {
+                        Err(error) if !error.is_database() => {
+                            self.fail_restore(&stopped, format!("restore failed: {error}"))
+                                .await
+                        }
+                        deferred => deferred,
+                    };
                 }
-                deferred => deferred,
-            };
+                Err(error) if error.is_database() => return Err(error),
+                Err(_) => {}
+            }
         }
         // Who asked for the interrupted restart is not kept: a working one ([`LaunchPurpose`]).
         let conversation = self.restart_conversation(&stopped).await;
