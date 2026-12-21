@@ -242,3 +242,40 @@ fn a_resume_that_fails_again_shows_why_and_the_resume_key_not_a_success() {
 fn the_help_lists_the_resume_key() {
     assert!(HELP.contains("  c                  resume"), "{HELP}");
 }
+
+#[test]
+fn a_hint_about_one_session_leaves_the_status_line_when_another_is_selected() {
+    let now = Instant::now();
+    let mut running = session("s00000000000b", 1, 2);
+    running.state = SessionStateView::Running;
+    let mut app = app_with(
+        &["app"],
+        vec![
+            session_in(
+                SessionStateView::Failed,
+                Some("its agent exited with status 1"),
+            ),
+            running,
+        ],
+        now,
+    );
+    app.key(Key::Char('r'), now);
+
+    app.key(Key::Char('j'), now);
+    let screen = screen_text(&app, now);
+
+    assert_eq!(app.selected(), Some("s00000000000b"));
+    assert!(!screen.contains("cannot restart"), "{screen}");
+}
+
+#[test]
+fn r_and_c_with_nothing_selected_say_so() {
+    let now = Instant::now();
+    let mut app = app_with(&["app"], Vec::new(), now);
+
+    let steps = press(&mut app, &[Key::Char('r'), Key::Char('c')], now);
+    let screen = screen_text(&app, now);
+
+    assert_eq!(sent(&steps), Vec::<Command>::new());
+    assert!(screen.contains("no session is selected"), "{screen}");
+}

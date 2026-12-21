@@ -158,6 +158,9 @@ pub(crate) struct Failure {
     /// The failed command's wire kind.
     pub(crate) kind: String,
     pub(crate) problem: String,
+    /// The session a hint of the TUI's own is about: it leaves the status line when the
+    /// selection moves to another session.
+    pub(crate) about_session: Option<String>,
 }
 
 impl App {
@@ -730,12 +733,14 @@ impl App {
         self.failure = Some(Failure {
             kind: kind.to_owned(),
             problem,
+            about_session: self.selected.clone(),
         });
     }
 
     fn ask_to_confirm(&mut self, confirm: fn(String) -> Confirm, used: &'static str) -> Step {
-        if let Some(session) = self.selected.clone() {
-            self.confirm = Some(confirm(session));
+        match self.selected.clone() {
+            Some(session) => self.confirm = Some(confirm(session)),
+            None => self.refuse("session", "no session is selected".to_owned()),
         }
         Step::used(used)
     }
@@ -774,6 +779,11 @@ impl App {
             Some(at) => at.saturating_add_signed(step).min(listed.len() - 1),
         };
         self.selected = Some(listed[next].id.clone());
+        if self.failure.as_ref().is_some_and(|failure| {
+            failure.about_session.is_some() && failure.about_session != self.selected
+        }) {
+            self.failure = None;
+        }
     }
 
     /// The first session after the selected one, in list order and wrapping around, that
@@ -943,18 +953,22 @@ impl App {
                         self.note(format!("{} is {}: {reason}", session.id, session.state));
                         // The key comes before the reason: a long reason is cut at the
                         // status line's end.
-                        Some(format!(
-                            "{} is {} ({}): {reason}",
-                            session.id,
-                            session.state,
-                            key_that_works(&session)
+                        Some((
+                            session.id.clone(),
+                            format!(
+                                "{} is {} ({}): {reason}",
+                                session.id,
+                                session.state,
+                                key_that_works(&session)
+                            ),
                         ))
                     }
                 };
                 self.board.put_session(*session);
-                self.failure = over.map(|problem| Failure {
+                self.failure = over.map(|(about_session, problem)| Failure {
                     kind: command_label(command),
                     problem,
+                    about_session: Some(about_session),
                 });
             }
             Reply::EndedFinished { ended, failed } => {
@@ -1056,7 +1070,11 @@ impl App {
         if !is_logged {
             self.note(format!("{kind}: {problem}"));
         }
-        self.failure = Some(Failure { kind, problem });
+        self.failure = Some(Failure {
+            kind,
+            problem,
+            about_session: None,
+        });
     }
 
     /// The pane follows the queue; it takes focus when it shows a request and gives it back
