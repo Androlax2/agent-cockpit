@@ -35,6 +35,7 @@ Sessions
                      blocked on you, ? when it asked you and still works
   N                  new session (project, agent, first message, in place or new clone)
   r                  restart the selected session (confirm with y)
+  c                  resume the selected failed or ended session (confirm with y)
   x                  exit the selected session (confirm with y)
   X                  exit every finished session (confirm with y)
 Projects
@@ -183,6 +184,7 @@ fn draw_view(app: &App, frame: &mut Frame<'_>, area: Rect, now: Instant) {
 pub(crate) fn status_line(app: &App) -> String {
     match (&app.confirm, &app.failure, &app.feed_problem) {
         (Some(Confirm::Restart(session)), ..) => format!("restart {session}? y to confirm"),
+        (Some(Confirm::Resume(session)), ..) => format!("resume {session}? y to confirm"),
         (Some(Confirm::Exit(session)), ..) => format!("exit {session}? y to confirm"),
         (Some(Confirm::ExitFinished(sessions)), ..) => {
             format!("exit {} finished sessions? y to confirm", sessions.len())
