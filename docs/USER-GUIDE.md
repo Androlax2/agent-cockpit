@@ -701,6 +701,8 @@ pack never edits your skill folders. `torlek brief --measure` counts its bytes a
 
 The TUI rings the terminal bell when a session finishes, asks a question or fails. Add `[tui]` with `attention_bell = false` to turn that off, then close the manager session and run `torlek tui` again.
 
+A session whose agent failed stays in the list with its reason. Select it and press `c`, then `y`, to resume its conversation, the same as `torlek session resume SESSION`; any other key cancels. `r` and Enter on it do not start anything: the status line says the session is failed and that `c` resumes it. When the daemon refuses the resume, for example because the conversation lives in the other sandbox mode than the session's first launch, its reason shows on the status line and in the log (`L`). A failed session with no conversation to resume says so, and `x` exits it.
+
 On a terminal narrower than 60 columns, such as a phone over SSH, the TUI switches to a
 one-column layout: requests and questions first, each with its whole command, then one line
 per session. Enter opens a session full screen and read-only; `i` types a line into it, Esc

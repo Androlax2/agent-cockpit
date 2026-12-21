@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use cockpit_protocol::{
-    ChangeBatch, Command, ErrorCode, ManagerPaneView, Reply, SessionStateView, ViewArea,
+    ChangeBatch, Command, ErrorCode, ManagerPaneView, Reply, SessionStateView, SessionView,
+    ViewArea,
 };
 
 use crate::attention::StartSource;
@@ -69,6 +70,8 @@ enum TakenKeys {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
     Restart(String),
+    /// A failed or ended session's conversation, reopened (#967).
+    Resume(String),
     Exit(String),
     /// The sessions of the finished group as the owner saw it: `y` ends only these.
     ExitFinished(Vec<String>),
@@ -463,6 +466,9 @@ impl App {
                 (Key::Char('y'), Confirm::Restart(session)) => {
                     Step::sending("restart", Command::SessionRestart { session })
                 }
+                (Key::Char('y'), Confirm::Resume(session)) => {
+                    Step::sending("resume", Command::SessionResume { session })
+                }
                 (Key::Char('y'), Confirm::Exit(session)) => {
                     Step::sending("exit", Command::SessionEnd { session })
                 }
@@ -654,7 +660,8 @@ impl App {
                 self.workflows = Some(workflows);
                 Step::sending("workflows", command)
             }
-            Key::Char('r') => self.ask_to_confirm(Confirm::Restart, "restart-ask"),
+            Key::Char('r') => self.restart_key(),
+            Key::Char('c') => self.resume_key(),
             Key::Char('x') => self.ask_to_confirm(Confirm::Exit, "exit-ask"),
             Key::Char('X') => {
                 let finished: Vec<String> = self
@@ -670,6 +677,60 @@ impl App {
             }
             _ => Step::used("unbound"),
         }
+    }
+
+    /// `r`: asks to restart, unless the daemon would refuse by the session's state; then it
+    /// says so and names the key that works (#967), so the key is never silent.
+    fn restart_key(&mut self) -> Step {
+        if let Some(session) = self.selected_session()
+            && matches!(
+                session.state,
+                SessionStateView::Failed | SessionStateView::Ended | SessionStateView::Asleep
+            )
+        {
+            let refusal = format!(
+                "{} is {}: cannot restart; {}",
+                session.id,
+                session.state,
+                key_that_works(session)
+            );
+            self.refuse("session-restart", refusal);
+            return Step::used("restart-refused");
+        }
+        self.ask_to_confirm(Confirm::Restart, "restart-ask")
+    }
+
+    /// `c`: asks to resume a failed or ended session, as `r` asks to restart one. The
+    /// daemon decides whether its conversation can be resumed and its refusal reaches the
+    /// status line.
+    fn resume_key(&mut self) -> Step {
+        if let Some(session) = self.selected_session()
+            && !session.state.is_over()
+        {
+            let refusal = format!(
+                "{} is {}: nothing to resume; {}",
+                session.id,
+                session.state,
+                key_that_works(session)
+            );
+            self.refuse("session-resume", refusal);
+            return Step::used("resume-refused");
+        }
+        self.ask_to_confirm(Confirm::Resume, "resume-ask")
+    }
+
+    fn selected_session(&self) -> Option<&SessionView> {
+        self.board.sessions.get(self.selected.as_deref()?)
+    }
+
+    /// A refusal the TUI decides itself: logged, and on the status line until a command of
+    /// the same kind succeeds.
+    fn refuse(&mut self, kind: &str, problem: String) {
+        self.note(format!("{kind}: {problem}"));
+        self.failure = Some(Failure {
+            kind: kind.to_owned(),
+            problem,
+        });
     }
 
     fn ask_to_confirm(&mut self, confirm: fn(String) -> Confirm, used: &'static str) -> Step {
@@ -857,9 +918,14 @@ impl App {
                         self.selected = Some(session.id.clone());
                         Some("started")
                     }
-                    Command::SessionShow { .. } if session.state.is_over() => None,
+                    Command::SessionShow { .. } | Command::SessionResume { .. }
+                        if session.state.is_over() =>
+                    {
+                        None
+                    }
                     Command::SessionShow { .. } => Some("opened"),
                     Command::SessionRestart { .. } => Some("restarted"),
+                    Command::SessionResume { .. } => Some("resumed"),
                     Command::SessionEnd { .. } => Some("exited"),
                     _ => Some("changed"),
                 };
@@ -867,19 +933,29 @@ impl App {
                     self.phone_open = Some(OpenSession::read_only(session.id.clone()));
                     send = Some(self.fit_command());
                 }
-                match what {
+                let over = match what {
                     Some(what) => {
                         self.note(format!("{what} {} in {}", session.id, session.working_dir));
+                        None
                     }
-                    None => self.note(format!(
-                        "{} is {}: {}",
-                        session.id,
-                        session.state,
-                        session.reason.as_deref().unwrap_or("-")
-                    )),
-                }
+                    None => {
+                        let reason = session.reason.as_deref().unwrap_or("-");
+                        self.note(format!("{} is {}: {reason}", session.id, session.state));
+                        // The key comes before the reason: a long reason is cut at the
+                        // status line's end.
+                        Some(format!(
+                            "{} is {} ({}): {reason}",
+                            session.id,
+                            session.state,
+                            key_that_works(&session)
+                        ))
+                    }
+                };
                 self.board.put_session(*session);
-                self.failure = None;
+                self.failure = over.map(|problem| Failure {
+                    kind: command_label(command),
+                    problem,
+                });
             }
             Reply::EndedFinished { ended, failed } => {
                 self.note(format!("exited {} finished sessions", ended.len()));
@@ -1098,6 +1174,20 @@ impl App {
             self.log.pop_front();
         }
         self.log.push_back(entry);
+    }
+}
+
+/// What the owner presses on a session that is not running, so a key that cannot work says
+/// which one does (#967).
+fn key_that_works(session: &SessionView) -> &'static str {
+    match session.state {
+        SessionStateView::Failed | SessionStateView::Ended if session.conversation.is_some() => {
+            "c resumes it"
+        }
+        SessionStateView::Failed => "no conversation; x exits it",
+        SessionStateView::Ended => "no conversation; N starts a new one",
+        SessionStateView::Asleep => "Enter wakes it",
+        _ => "r restarts it",
     }
 }
 
