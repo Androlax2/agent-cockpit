@@ -29,11 +29,16 @@ struct Home {
     dir: tempfile::TempDir,
     /// The state database of the running daemon, for the agent-report fixture.
     database: Mutex<Option<Arc<cockpit_turso::Database>>>,
+    /// The running daemon's sessions, for the entry points no protocol command reaches alone.
+    sessions: Mutex<Option<Arc<cockpit_sessions::Sessions>>>,
 }
 
 #[derive(Clone, Copy)]
 struct Variant {
     can_resume: bool,
+    /// Why it withholds `resume`, as an adapter whose version's probe found a requirement of it
+    /// missing (#1491).
+    resume_withheld: Option<&'static str>,
     names_conversation: bool,
     /// The status its agent exits with at once, after printing the line to stderr.
     exits_with: Option<(u8, &'static str)>,
@@ -49,6 +54,7 @@ struct Variant {
 
 const BASELINE: Variant = Variant {
     can_resume: true,
+    resume_withheld: None,
     names_conversation: true,
     exits_with: None,
     chooses: false,
@@ -90,6 +96,12 @@ const NOT_RESUMING: Variant = Variant {
     ..BASELINE
 };
 
+/// A provider whose version's probe took `resume` away, as Claude Code 2.1.347's did (#1491).
+const WITHHOLDING_RESUME: Variant = Variant {
+    resume_withheld: Some("flag --resume in `fake --help` is missing in 9.9.9"),
+    ..BASELINE
+};
+
 /// A provider whose agent exits while a process it started keeps running, away from its
 /// terminal: the session stays running with nobody in it (#406).
 const LEAVING_A_PROCESS: Variant = Variant {
@@ -108,6 +120,7 @@ impl Home {
         Home {
             dir: tempfile::tempdir().unwrap(),
             database: Mutex::new(None),
+            sessions: Mutex::new(None),
         }
     }
 
@@ -191,6 +204,9 @@ impl Home {
         if !variant.can_resume {
             provider = provider.without_resume();
         }
+        if let Some(reason) = variant.resume_withheld {
+            provider = provider.withholding_resume(reason);
+        }
         if !variant.names_conversation {
             provider = provider.unnamed_conversations();
         }
@@ -266,12 +282,18 @@ impl Home {
 
     fn keep_database(&self, capabilities: &Capabilities) {
         *self.database.lock().unwrap() = Some(Arc::clone(&capabilities.database));
+        *self.sessions.lock().unwrap() = Some(Arc::clone(&capabilities.sessions));
+    }
+
+    fn sessions(&self) -> Arc<cockpit_sessions::Sessions> {
+        self.sessions.lock().unwrap().clone().unwrap()
     }
 
     /// Stops `daemon` as a crash would leave things: its agents keep running.
     fn stop(&self, daemon: Daemon) {
         drop(daemon);
         self.database.lock().unwrap().take();
+        self.sessions.lock().unwrap().take();
     }
 
     /// A Git project registered through the daemon, returning its root.
@@ -402,6 +424,21 @@ impl Home {
         .await
         .unwrap();
         write.commit().await.unwrap();
+    }
+
+    /// Starts a session on a provider that resumes, then restarts the daemon with every agent
+    /// gone on one whose probe took `resume` away (#1491). Returns the session's id and the
+    /// restarted daemon.
+    async fn restore_without_resume(&self) -> (String, Daemon) {
+        let daemon = self.start(BASELINE, settings()).await;
+        let client = connect(&daemon).await;
+        let root = self.project(&client).await;
+        let started = new_session(&client, &root, None).await;
+        self.launches(1).await;
+        drop(client);
+        self.stop(daemon);
+        self.lose_every_agent();
+        (started.id, self.start(WITHHOLDING_RESUME, settings()).await)
     }
 
     /// Starts a session whose agent names no conversation, then restarts the daemon with
@@ -1811,6 +1848,98 @@ async fn a_failed_restore_is_reported_and_not_retried() {
         SessionStateView::Failed
     );
     home.still_logged(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_while_the_provider_withholds_resume_leaves_the_session_asleep_with_its_conversation()
+ {
+    let home = Home::new();
+
+    let (session, daemon) = home.restore_without_resume().await;
+
+    let client = connect(&daemon).await;
+    let deferred = sessions(&client, false).await;
+    assert_eq!(deferred[0].id, session);
+    assert_eq!(deferred[0].state, SessionStateView::Asleep, "{deferred:?}");
+    assert_eq!(deferred[0].conversation.as_deref(), Some("conversation-1"));
+    assert_eq!(
+        deferred[0].reason.as_deref(),
+        Some(
+            "restore deferred: fake cannot resume a conversation now: flag --resume in \
+             `fake --help` is missing in 9.9.9; it wakes once fake resumes again"
+        )
+    );
+    home.still_logged(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_restore_wakes_on_open_with_its_conversation_once_the_provider_resumes() {
+    let home = Home::new();
+    let (session, daemon) = home.restore_without_resume().await;
+    home.stop(daemon);
+    let daemon = home.start(BASELINE, settings()).await;
+    let id = cockpit_sessions::SessionId::parse(&session).unwrap();
+
+    let woken = home
+        .sessions()
+        .wake(&id, cockpit_sessions::WakeCause::Open)
+        .await
+        .unwrap();
+
+    assert_eq!(woken.state, cockpit_sessions::SessionState::Running);
+    let launches = home.launches(2).await;
+    assert_eq!(
+        (launches[1].mode.as_str(), launches[1].conversation.as_str()),
+        ("resume", "conversation-1")
+    );
+    drop(daemon);
+}
+
+/// #1491 on the path of a restart a crash interrupted: its stop is finished, then its
+/// conversation waits asleep as any other restore's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_restart_restored_while_the_provider_withholds_resume_is_left_asleep() {
+    let home = Home::new();
+    let daemon = home.start(BASELINE, settings()).await;
+    let client = connect(&daemon).await;
+    let root = home.project(&client).await;
+    let started = new_session(&client, &root, None).await;
+    let first = home.launches(1).await;
+    drop(client);
+    home.leave_stopping(&started.id, "restart").await;
+    home.stop(daemon);
+
+    let daemon = home.start(WITHHOLDING_RESUME, settings()).await;
+
+    let client = connect(&daemon).await;
+    let deferred = sessions(&client, false).await;
+    assert_eq!(deferred[0].state, SessionStateView::Asleep, "{deferred:?}");
+    assert_eq!(deferred[0].conversation.as_deref(), Some("conversation-1"));
+    assert!(!is_alive(first[0].pid), "the old agent was stopped");
+    home.still_logged(1).await;
+}
+
+/// #1491: a conversation the owner's new sandbox setting cannot reach would never wake, so
+/// the interrupted restart fails as before instead of waiting asleep.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_restart_restored_without_resume_after_a_sandbox_change_is_left_failed() {
+    let home = Home::new();
+    let daemon = home.start(BASELINE, settings()).await;
+    let client = connect(&daemon).await;
+    let root = home.project(&client).await;
+    let started = new_session(&client, &root, None).await;
+    home.launches(1).await;
+    drop(client);
+    home.leave_stopping(&started.id, "restart").await;
+    home.stop(daemon);
+    let mut sandboxed = settings();
+    sandboxed.owner.sandbox = cockpit_config::AgentSandbox::Required;
+
+    let daemon = home.start(WITHHOLDING_RESUME, sandboxed).await;
+
+    let client = connect(&daemon).await;
+    let failed = sessions(&client, false).await;
+    assert_eq!(failed[0].state, SessionStateView::Failed, "{failed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

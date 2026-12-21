@@ -372,6 +372,9 @@ pub enum Restored {
     StopNotFinished(SessionId, String),
     /// Reopening failed; the session is `failed` with this reason and is not retried.
     Failed(SessionId, String),
+    /// Its provider withholds `resume` now; the session is `asleep` with its conversation and
+    /// this reason, and a wake reopens it once the provider resumes again (#1491).
+    Deferred(SessionId, String),
 }
 
 /// What one [`crate::Sessions::tick`] changed.

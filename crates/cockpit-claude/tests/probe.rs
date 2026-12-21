@@ -208,6 +208,41 @@ fn a_launch_environment_name_the_program_lost_is_named() {
     );
 }
 
+/// #1491: 2.1.347 lost this name, and taking every capability away for it left the daemon's
+/// restore unable to resume a single Claude conversation.
+#[test]
+fn a_lost_sessionend_hook_timeout_takes_away_only_what_the_bridge_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let lost = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+    let program = fake_claude(dir.path(), &LAUNCH_FLAGS, &[lost]);
+
+    let found = probe(&program, NEW_VERSION).unwrap();
+
+    let capabilities = adapter(program, NEW_VERSION, found).capabilities();
+    for lost in [Capability::Events, Capability::Outcome, Capability::Inbox] {
+        assert_eq!(capabilities.availability(lost), Availability::Unavailable);
+    }
+    assert!(capabilities.supports(Capability::Resume));
+}
+
+/// What `torlek doctor` shows of the probe still names the lost variable and what it takes.
+#[test]
+fn a_lost_sessionend_hook_timeout_is_named_in_the_probe_summary_with_what_it_takes_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let lost = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+    let program = fake_claude(dir.path(), &LAUNCH_FLAGS, &[lost]);
+
+    let found = probe(&program, NEW_VERSION).unwrap();
+
+    assert_eq!(
+        found.summary(),
+        format!(
+            "{NEW_VERSION}: `{lost}` in the claude program is missing, taking away events, \
+             outcome, inbox"
+        )
+    );
+}
+
 #[test]
 fn launch_environment_names_packed_with_no_separator_leave_effort_and_model_available() {
     let dir = tempfile::tempdir().unwrap();

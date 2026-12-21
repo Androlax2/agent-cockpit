@@ -90,6 +90,16 @@ impl FakeProvider {
         self
     }
 
+    /// Without the `resume` capability, withheld with `reason`, as an adapter withholds what
+    /// the runtime probe of its version found a requirement of missing.
+    pub fn withholding_resume(mut self, reason: &str) -> FakeProvider {
+        self.can_resume = false;
+        self.reported = self
+            .reported
+            .withholding(Capability::Resume, reason.to_owned());
+        self
+    }
+
     /// Never names the conversation it launches, so it cannot be resumed.
     pub fn unnamed_conversations(mut self) -> FakeProvider {
         self.names_conversation = false;
