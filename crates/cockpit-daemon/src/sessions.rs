@@ -572,6 +572,9 @@ pub(crate) async fn restore(sessions: &Sessions) -> Result<(), Error> {
             Restored::Failed(id, reason) => {
                 tracing::warn!(session = %id, reason, "a session could not be restored");
             }
+            Restored::Deferred(id, reason) => {
+                tracing::warn!(session = %id, reason, "a session's restore was deferred");
+            }
         }
     }
     tracing::info!(sessions = restored.len(), "restored sessions");

@@ -956,7 +956,9 @@ impl Sessions {
     /// new work is accepted. Startup reports and context reads must already be served.
     /// A session that was active and whose agent is gone is reopened
     /// with its conversation, without a key press; a reopen that fails leaves the session
-    /// `failed` with the reason and is not retried. Stops under way are finished. Only a
+    /// `failed` with the reason and is not retried. One whose provider withholds `resume`
+    /// now is left `asleep` instead, with its conversation (#1491). Stops under way are
+    /// finished. Only a
     /// state-database error stops the start: one finishing a stop (#251), or one that kept
     /// a failure from being recorded.
     pub async fn restore(&self) -> Result<Vec<Restored>, Error> {
@@ -1052,6 +1054,15 @@ impl Sessions {
         if to != StopTarget::Restart {
             return Ok(Restored::StopFinished(id, stopped.state));
         }
+        if let Some(reason) = self.restore_deferral(&stopped) {
+            return match self.defer_restore(&stopped, reason).await {
+                Err(error) if !error.is_database() => {
+                    self.fail_restore(&stopped, format!("restore failed: {error}"))
+                        .await
+                }
+                deferred => deferred,
+            };
+        }
         // Who asked for the interrupted restart is not kept: a working one ([`LaunchPurpose`]).
         let conversation = self.restart_conversation(&stopped).await;
         match self
@@ -1111,6 +1122,9 @@ impl Sessions {
                     .await;
             }
         }
+        if let Some(reason) = self.restore_deferral(session) {
+            return self.defer_restore(session, reason).await;
+        }
         let kind = if self.launching_for_restart(session).await? {
             LaunchKind::Restart
         } else {
@@ -1169,6 +1183,39 @@ impl Sessions {
             SessionState::Launching,
         )
         .await
+    }
+
+    /// Why restore leaves `session` asleep instead of reopening it: its conversation is named
+    /// and its provider withholds `resume` now, as an adapter does when the probe of its
+    /// untested version found a requirement missing (#1491). That is the provider's state at
+    /// this daemon's start, not the session's, so the session keeps its conversation for a
+    /// wake once a later start finds `resume` again. `None` otherwise: a provider that never
+    /// offers `resume`, or one this daemon does not know, fails the reopen as before.
+    fn restore_deferral(&self, session: &Session) -> Option<String> {
+        session.conversation.as_ref()?;
+        let provider = self.provider(Some(session.provider.as_str())).ok()?;
+        let capabilities = provider.capabilities();
+        let withheld = capabilities.withheld(Capability::Resume)?;
+        Some(format!(
+            "restore deferred: {name} cannot resume a conversation now: {withheld}; it wakes \
+             once {name} resumes again",
+            name = session.provider
+        ))
+    }
+
+    /// Leaves a session whose restore is deferred `asleep` with `reason`, from whatever
+    /// active state it was in. Its agent is already stopped and its self grants stay, as
+    /// after a sleep.
+    async fn defer_restore(&self, session: &Session, reason: String) -> Result<Restored, Error> {
+        self.transition(
+            &session.id,
+            &[session.state],
+            SessionState::Asleep,
+            Some(&reason),
+            "restore",
+        )
+        .await?;
+        Ok(Restored::Deferred(session.id.clone(), reason))
     }
 
     /// Leaves a session restore could not reopen `failed` with `reason`, from whatever
