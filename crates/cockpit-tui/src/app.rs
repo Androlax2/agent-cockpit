@@ -151,6 +151,10 @@ pub struct App {
     pub(crate) version_scroll: usize,
     /// The owner asked to reopen the TUI on the installed release; the runtime takes it.
     is_reopen_asked: bool,
+    /// The release whose upgrade waits for the owner's `y` in the version details.
+    pub(crate) upgrade_confirm: Option<String>,
+    /// The release the owner confirmed an upgrade to; the runtime takes it.
+    upgrade_asked: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +200,16 @@ impl App {
     /// Whether the owner asked to reopen the TUI on the installed release, once.
     pub fn take_reopen(&mut self) -> bool {
         std::mem::take(&mut self.is_reopen_asked)
+    }
+
+    /// The release to start `torlek upgrade` for, once.
+    pub fn take_upgrade(&mut self) -> Option<String> {
+        self.upgrade_asked.take()
+    }
+
+    /// Whether the installed `torlek upgrade` started the upgrade, or why not.
+    pub fn upgrade_started(&mut self, answer: Result<(), String>) {
+        self.versions.upgrade_started(answer);
     }
 
     /// Whether to ring the terminal bell now: a session newly finished, asks a question or
@@ -366,6 +380,14 @@ impl App {
     }
 
     pub fn key(&mut self, key: Key, now: Instant) -> Step {
+        if let Some(release) = self.upgrade_confirm.take() {
+            if key != Key::Char('y') {
+                return Step::used("upgrade-cancel");
+            }
+            self.versions.upgrade_asked();
+            self.upgrade_asked = Some(release);
+            return Step::used("upgrade");
+        }
         if let Some(overlay) = self.overlay {
             return match key {
                 Key::Esc | Key::Char('q') => {
@@ -531,7 +553,19 @@ impl App {
         self.list_key(key)
     }
 
-    /// In the version details: `j` and `k` scroll, `R` reopens a TUI older than installed.
+    /// Asks in the version details to confirm the upgrade to the release on offer.
+    fn ask_to_upgrade(&mut self) -> Step {
+        let Some(release) = self.versions.upgrade_target().map(str::to_owned) else {
+            return Step::used("unbound");
+        };
+        self.upgrade_confirm = Some(release);
+        self.version_scroll = 0;
+        self.open(Overlay::Versions);
+        Step::used("upgrade-ask")
+    }
+
+    /// In the version details: `j` and `k` scroll, `U` upgrades to the release on offer, `R`
+    /// reopens a TUI older than installed.
     fn version_key(&mut self, key: Key) -> Step {
         match key {
             Key::Char('j') | Key::Down => {
@@ -551,6 +585,7 @@ impl App {
                 self.is_reopen_asked = true;
                 Step::used("tui-reopen")
             }
+            Key::Char('U') => self.ask_to_upgrade(),
             _ => Step::used("unbound"),
         }
     }
@@ -658,6 +693,7 @@ impl App {
                 self.version_scroll = 0;
                 self.open(Overlay::Versions)
             }
+            Key::Char('U') => self.ask_to_upgrade(),
             Key::Char('F') => {
                 let (workflows, command) = Workflows::open();
                 self.workflows = Some(workflows);

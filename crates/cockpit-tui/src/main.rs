@@ -107,6 +107,8 @@ enum Input {
     Answer(Box<(Sent, Result<Reply, String>)>),
     /// What the installed `torlek update status` printed (#1497).
     Installed(Result<String, String>),
+    /// Whether the installed `torlek upgrade` started the upgrade the owner confirmed.
+    UpgradeStarted(Result<(), String>),
 }
 
 /// What `torlek tui` told the column.
@@ -196,16 +198,15 @@ async fn run(
     let (inputs, mut received) = mpsc::channel::<Input>(256);
     let reader = inputs.clone();
     std::thread::spawn(move || read_keys(&reader));
-    let installed = inputs.clone();
-    let installed_profile = profile.clone();
-    std::thread::spawn(move || {
-        poll_installed(
-            &torlek,
-            &installed_profile,
-            state_home.as_deref(),
-            &installed,
-        );
-    });
+    let torlek = InstalledTorlek {
+        program: torlek,
+        profile: profile.clone(),
+        state_home,
+    };
+    let polled = torlek.clone();
+    let poll_answers = inputs.clone();
+    std::thread::spawn(move || poll_installed(&polled, &poll_answers));
+    let upgrade_answers = inputs.clone();
     let (requests, pending) = mpsc::unbounded_channel::<Sent>();
     let (feed_events, mut feed) = mpsc::channel::<FeedEvent>(1);
     tokio::spawn(follow_feed(socket.clone(), feed_events));
@@ -250,6 +251,12 @@ async fn run(
                 None => return Err("the key reader stopped".to_owned()),
                 Some(Input::Resized) => send(&requests, app.fit_command(), false)?,
                 Some(Input::Installed(answer)) => app.installed_answered(answer),
+                Some(Input::UpgradeStarted(answer)) => {
+                    if let Err(problem) = &answer {
+                        tracing::warn!(problem, "the upgrade did not start");
+                    }
+                    app.upgrade_started(answer);
+                }
                 Some(Input::Key(key)) => {
                     let step = app.key(key, Instant::now());
                     record_usage(&step);
@@ -272,6 +279,16 @@ async fn run(
         if app.take_bell() {
             ring_bell();
         }
+        if let Some(release) = app.take_upgrade() {
+            tracing::info!(release, "starting the upgrade");
+            let torlek = torlek.clone();
+            let answers = upgrade_answers.clone();
+            std::thread::spawn(move || {
+                let started = torlek.answer(&["upgrade", &release]).map(drop);
+                // Gone only when the TUI stops, and the upgrade goes on without it.
+                let _ = answers.blocking_send(Input::UpgradeStarted(started));
+            });
+        }
         if app.take_reopen() {
             return Ok(Ended::Reopen);
         }
@@ -280,17 +297,11 @@ async fn run(
 
 /// Asks the installed `torlek` what is installed and what is newer, again at every refresh,
 /// on a thread of its own: the answer may wait 3 seconds for the release list, and neither
-/// drawing nor input waits with it (#1497). `state_home` makes it read the `update.json` the
-/// owner's `torlek update` writes: this pane has the daemon's environment, not their shell's.
-fn poll_installed(
-    torlek: &Path,
-    profile: &str,
-    state_home: Option<&Path>,
-    inputs: &mpsc::Sender<Input>,
-) {
+/// drawing nor input waits with it (#1497).
+fn poll_installed(torlek: &InstalledTorlek, inputs: &mpsc::Sender<Input>) {
     let mut logged_problem = None;
     loop {
-        let answer = installed_status(torlek, profile, state_home);
+        let answer = torlek.answer(&["update", "status"]);
         if let Err(problem) = &answer
             && logged_problem.as_ref() != Some(problem)
         {
@@ -304,30 +315,40 @@ fn poll_installed(
     }
 }
 
-fn installed_status(
-    torlek: &Path,
-    profile: &str,
-    state_home: Option<&Path>,
-) -> Result<String, String> {
-    let mut command = std::process::Command::new(torlek);
-    command
-        .args(["--profile", profile, "update", "status"])
-        .stdin(Stdio::null());
-    if let Some(state_home) = state_home {
-        command.env("XDG_STATE_HOME", state_home);
+/// The installed `torlek`, which an install replaces, run for this TUI's profile.
+#[derive(Clone)]
+struct InstalledTorlek {
+    program: PathBuf,
+    profile: String,
+    /// Makes it use the `update.json` and `upgrade.json` the owner's own `torlek` does: this
+    /// pane has the daemon's environment, not their shell's.
+    state_home: Option<PathBuf>,
+}
+
+impl InstalledTorlek {
+    /// Runs it with `words` to its end; what it printed, or why it failed.
+    fn answer(&self, words: &[&str]) -> Result<String, String> {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(["--profile", &self.profile])
+            .args(words)
+            .stdin(Stdio::null());
+        if let Some(state_home) = &self.state_home {
+            command.env("XDG_STATE_HOME", state_home);
+        }
+        let shown = format!("{} {}", self.program.display(), words.join(" "));
+        let output = command
+            .output()
+            .map_err(|error| format!("cannot run {}: {error}", self.program.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`{shown}` failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        String::from_utf8(output.stdout).map_err(|_| format!("`{shown}` answered no UTF-8"))
     }
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot run {}: {error}", torlek.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "`{} update status` failed ({}): {}",
-            torlek.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    String::from_utf8(output.stdout).map_err(|_| "the update status is not UTF-8".to_owned())
 }
 
 /// The terminal bell: works over SSH and inside tmux, where `bell-action` decides what the

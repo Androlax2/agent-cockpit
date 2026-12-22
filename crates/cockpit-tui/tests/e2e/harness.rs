@@ -517,17 +517,53 @@ impl Cockpit {
         }
     }
 
-    /// A stand-in `curl` on the daemon's and the TUI's `PATH`: logs that it ran, then runs
-    /// `then` (shell). The release list never comes from the network.
+    /// A stand-in `curl`: the release list never comes from the network.
     pub fn stand_in_curl(&self, then: &str) {
-        let path = self.root.join("bin/curl");
-        let log = self.root.join("curl.runs");
+        self.stand_in("curl", then);
+    }
+
+    /// A stand-in for `program` on the daemon's and the TUI's `PATH`: logs its arguments, then
+    /// runs `then` (shell).
+    fn stand_in(&self, program: &str, then: &str) {
+        let path = self.root.join("bin").join(program);
+        let log = self.root.join(format!("{program}.runs"));
         std::fs::write(
             &path,
-            format!("#!/bin/sh\necho ran >>'{}'\n{then}\n", log.display()),
+            format!("#!/bin/sh\necho \"$*\" >>'{}'\n{then}\n", log.display()),
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The unit `torlek daemon install` would have written for this home's daemon, and a
+    /// stand-in `systemd-run` whose upgrade leaves `progress` as its `upgrade.json`.
+    pub fn stand_in_upgrade(&self, progress: &serde_json::Value) {
+        let units = self.root.join("config/systemd/user");
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(
+            units.join("torlek-dev.service"),
+            format!(
+                "[Unit]\nX-Torlek-Profile=dev\n[Service]\nEnvironment=\"XDG_CONFIG_HOME={root}/config\"\n\
+                 Environment=\"XDG_STATE_HOME={root}/state\"\n",
+                root = self.root.display()
+            ),
+        )
+        .unwrap();
+        let fixture = self.root.join("progress.json");
+        std::fs::write(&fixture, progress.to_string()).unwrap();
+        self.stand_in(
+            "systemd-run",
+            &format!(
+                "cp '{}' '{}/state/torlek-dev/upgrade.json'",
+                fixture.display(),
+                self.root.display()
+            ),
+        );
+    }
+
+    /// The arguments of each `systemd-run`, one line per run.
+    pub fn units_started(&self) -> String {
+        std::fs::read_to_string(self.root.join("systemd-run.runs")).unwrap_or_default()
     }
 
     /// The stand-in `curl` answers a release list naming `releases`, newest first.

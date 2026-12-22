@@ -1,7 +1,9 @@
 //! The versions in play (#1497): the installed release, which the installed `torlek` answers
 //! for (`torlek update status`), the release this TUI runs, the one the daemon runs and each
 //! live session's bundle (`version-report`), and the newer release that may be shown. One row
-//! at the bottom of every screen, and a details view (`V`).
+//! at the bottom of every screen, and a details view (`V`), which also starts an upgrade to the
+//! newer release (`U`) and follows it: the installed `torlek upgrade` does the work, and
+//! `torlek update status` says how far it is.
 
 use cockpit_protocol::{SessionBundleView, VersionReportView};
 use serde_json::Value;
@@ -16,6 +18,99 @@ pub(crate) struct InstalledRelease {
     route: Option<String>,
     /// Why the check or its state could not be read.
     problem: Option<String>,
+    /// Whether this `torlek` has the `upgrade` verb: releases before it answer no such field.
+    has_upgrade_verb: bool,
+    upgrade: Option<Upgrade>,
+}
+
+/// The last `torlek upgrade`, while it still concerns this installation.
+#[derive(Debug)]
+struct Upgrade {
+    from: String,
+    to: String,
+    state: UpgradeState,
+    /// The step it is at, or ended at, in words.
+    doing: String,
+    problem: Option<String>,
+    /// What the owner runs to bring the previous release back; empty when it runs.
+    recovery: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeState {
+    Running,
+    Upgraded,
+    Failed,
+    /// It stopped without an end: a power cut, or its unit was killed.
+    Interrupted,
+}
+
+impl Upgrade {
+    /// `None` for no upgrade, and for a state a later release may add.
+    fn from_value(value: &Value) -> Option<Upgrade> {
+        let text_of = |name: &str| value[name].as_str().map(str::to_owned);
+        let state = match value["state"].as_str()? {
+            "running" => UpgradeState::Running,
+            "upgraded" => UpgradeState::Upgraded,
+            "failed" => UpgradeState::Failed,
+            "interrupted" => UpgradeState::Interrupted,
+            _ => return None,
+        };
+        let recovery = value["recovery"].as_array().into_iter().flatten();
+        Some(Upgrade {
+            from: text_of("from")?,
+            to: text_of("to")?,
+            state,
+            doing: text_of("doing")?,
+            problem: text_of("problem"),
+            recovery: recovery
+                .filter_map(|command| command.as_str().map(str::to_owned))
+                .collect(),
+        })
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![match self.state {
+            UpgradeState::Running => {
+                format!("Upgrading {} to {}: {}", self.from, self.to, self.doing)
+            }
+            UpgradeState::Upgraded => format!("Upgraded {} to {}", self.from, self.to),
+            UpgradeState::Failed => {
+                format!("The upgrade to {} failed while {}", self.to, self.doing)
+            }
+            UpgradeState::Interrupted => {
+                format!(
+                    "The upgrade to {} was cut short while {}",
+                    self.to, self.doing
+                )
+            }
+        }];
+        if let Some(problem) = &self.problem {
+            lines.push(format!("  {problem}"));
+        }
+        if matches!(self.state, UpgradeState::Running | UpgradeState::Upgraded) {
+            return lines;
+        }
+        if self.recovery.is_empty() {
+            lines.push(format!("  {} is still installed and running", self.from));
+        } else {
+            lines.push(format!("  to bring {} back, run in a terminal:", self.from));
+            lines.extend(self.recovery.iter().map(|command| format!("  {command}")));
+        }
+        lines
+    }
+}
+
+/// Where the owner's `U` stands, until `torlek update status` tells of the upgrade itself.
+#[derive(Debug, Default)]
+enum UpgradeStart {
+    #[default]
+    NotAsked,
+    /// `torlek upgrade` was asked for and has not answered.
+    Asked,
+    /// It answered; the next status shows the upgrade.
+    Started,
+    Refused(String),
 }
 
 #[derive(Debug)]
@@ -50,6 +145,8 @@ impl InstalledRelease {
             offer,
             route: text_of(&answer["route"]),
             problem: text_of(&answer["problem"]),
+            has_upgrade_verb: answer.get("upgrade").is_some(),
+            upgrade: Upgrade::from_value(&answer["upgrade"]),
         })
     }
 }
@@ -70,6 +167,7 @@ pub(crate) struct Versions {
     installed: Option<Result<InstalledRelease, String>>,
     /// `None` while the daemon answers no version request.
     daemon: Option<RunningDaemon>,
+    upgrade_start: UpgradeStart,
 }
 
 impl Versions {
@@ -82,6 +180,105 @@ impl Versions {
 
     pub(crate) fn installed_answered(&mut self, answer: Result<String, String>) {
         self.installed = Some(answer.and_then(|text| InstalledRelease::from_json(&text)));
+        let is_answered = match self.upgrade_start {
+            UpgradeStart::NotAsked | UpgradeStart::Asked => false,
+            UpgradeStart::Started => true,
+            // Old news once an upgrade runs after all, or the release is no longer on offer.
+            UpgradeStart::Refused(_) => {
+                self.installed_release()
+                    .is_some_and(|installed| installed.offer.is_none())
+                    || self
+                        .upgrade()
+                        .is_some_and(|upgrade| upgrade.state == UpgradeState::Running)
+            }
+        };
+        if is_answered {
+            self.upgrade_start = UpgradeStart::NotAsked;
+        }
+    }
+
+    /// The release `U` upgrades to: the one on offer, when `torlek upgrade` can install it and
+    /// none is under way.
+    pub(crate) fn upgrade_target(&self) -> Option<&str> {
+        let installed = self.installed_release()?;
+        // While an upgrade still has recovery commands to run, `torlek upgrade` refuses another.
+        let is_recovered = installed
+            .upgrade
+            .as_ref()
+            .is_none_or(|upgrade| upgrade.recovery.is_empty());
+        let can_start = installed.has_upgrade_verb && installed.route.is_none() && is_recovered;
+        let offer = installed.offer.as_ref()?;
+        (can_start && !self.is_upgrading()).then_some(offer.version.as_str())
+    }
+
+    pub(crate) fn upgrade_asked(&mut self) {
+        self.upgrade_start = UpgradeStart::Asked;
+    }
+
+    pub(crate) fn upgrade_started(&mut self, answer: Result<(), String>) {
+        self.upgrade_start = match answer {
+            Ok(()) => UpgradeStart::Started,
+            Err(problem) => UpgradeStart::Refused(problem),
+        };
+    }
+
+    fn upgrade(&self) -> Option<&Upgrade> {
+        self.installed_release()?.upgrade.as_ref()
+    }
+
+    fn is_upgrading(&self) -> bool {
+        matches!(
+            self.upgrade_start,
+            UpgradeStart::Asked | UpgradeStart::Started
+        ) || self
+            .upgrade()
+            .is_some_and(|upgrade| upgrade.state == UpgradeState::Running)
+    }
+
+    /// What the row says of an upgrade; `None` once it is done: the versions then say the rest.
+    fn upgrade_part(&self) -> Option<String> {
+        match &self.upgrade_start {
+            UpgradeStart::Asked | UpgradeStart::Started => {
+                return Some("starting the upgrade".to_owned());
+            }
+            UpgradeStart::Refused(_) => return Some("the upgrade did not start".to_owned()),
+            UpgradeStart::NotAsked => {}
+        }
+        let upgrade = self.upgrade()?;
+        // The old release runs and the owner put the new one off: nothing is left to say.
+        let is_settled = upgrade.recovery.is_empty()
+            && self
+                .installed_release()
+                .is_none_or(|installed| installed.offer.is_none());
+        if is_settled && upgrade.state != UpgradeState::Running {
+            return None;
+        }
+        match upgrade.state {
+            UpgradeState::Running => {
+                Some(format!("upgrading to {}: {}", upgrade.to, upgrade.doing))
+            }
+            UpgradeState::Upgraded => None,
+            UpgradeState::Failed => Some(format!("the upgrade to {} failed", upgrade.to)),
+            UpgradeState::Interrupted => {
+                Some(format!("the upgrade to {} was cut short", upgrade.to))
+            }
+        }
+    }
+
+    /// What `U` asks the owner to confirm.
+    pub(crate) fn upgrade_question(&self, target: &str) -> Vec<String> {
+        let installed = self.installed_version().unwrap_or("unknown");
+        vec![
+            format!("Upgrade Torlek {installed} to {target}?"),
+            "y to confirm, any other key cancels".to_owned(),
+            String::new(),
+            format!("Downloads and checks {target}, then restarts the daemon on it."),
+            "Running sessions continue on their old bundle; restart each when it suits you."
+                .to_owned(),
+            "The state database is backed up first.".to_owned(),
+            format!("If the new daemon does not answer, {installed} comes back."),
+            "Alpha releases may reset your data: read the release notes first (V).".to_owned(),
+        ]
     }
 
     pub(crate) fn daemon_reported(&mut self, report: Box<VersionReportView>) {
@@ -151,6 +348,11 @@ impl Versions {
     /// The row every screen ends with; `None` in an app built without a release.
     pub(crate) fn row(&self) -> Option<String> {
         let tui = self.tui.as_deref()?;
+        let upgrade = self.upgrade_part();
+        // The versions differ until it ends, and the daemon goes away: only the step matters.
+        if let Some(step) = upgrade.as_ref().filter(|_| self.is_upgrading()) {
+            return Some(format!("{step} · V details"));
+        }
         let mut parts = Vec::new();
         let offer = self
             .installed_release()
@@ -188,6 +390,8 @@ impl Versions {
                 None => format!("torlek {}", installed.version),
             }),
         }
+        let has_upgrade_news = upgrade.is_some();
+        parts.extend(upgrade);
         let older_count = self.older_sessions().len();
         match older_count {
             0 => {}
@@ -199,8 +403,13 @@ impl Versions {
             Some(Err(_)) => true,
             Some(Ok(installed)) => installed.problem.is_some(),
         };
-        if offer.is_some() {
+        if has_upgrade_news {
+            parts.push("V details".to_owned());
+        } else if offer.is_some() {
             parts.push("V release notes".to_owned());
+            if self.upgrade_target().is_some() {
+                parts.push("U upgrade".to_owned());
+            }
         } else if has_problem
             || older_count > 0
             || self.is_tui_outdated()
@@ -228,11 +437,24 @@ impl Versions {
         if let Some(Err(problem)) = &self.installed {
             lines.push(format!("the installed release is unknown: {problem}"));
         }
+        match &self.upgrade_start {
+            UpgradeStart::Asked | UpgradeStart::Started => {
+                lines.push("Starting the upgrade".to_owned());
+            }
+            UpgradeStart::Refused(problem) => {
+                lines.push("The upgrade did not start".to_owned());
+                lines.push(format!("  {problem}"));
+            }
+            UpgradeStart::NotAsked => {
+                lines.extend(self.upgrade().map(Upgrade::lines).unwrap_or_default());
+            }
+        }
         if let Some(installed) = self.installed_version() {
             if self.is_tui_outdated() {
                 lines.push(format!("TUI: press R to reopen it on {installed}"));
             }
-            if self.is_daemon_outdated() {
+            // An upgrade restarts it by itself.
+            if self.is_daemon_outdated() && !self.is_upgrading() {
                 lines.push(
                     "daemon: restart it with `torlek daemon install`; agent sessions keep running"
                         .to_owned(),
@@ -260,14 +482,14 @@ impl Versions {
             });
         }
         if let Some(installed) = self.installed_release() {
-            lines.extend(update_lines(installed));
+            lines.extend(update_lines(installed, self.upgrade_target().is_some()));
         }
         lines
     }
 }
 
 /// The newer release and how this installation is updated.
-fn update_lines(installed: &InstalledRelease) -> Vec<String> {
+fn update_lines(installed: &InstalledRelease, can_upgrade: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(problem) = &installed.problem {
         lines.push(String::new());
@@ -283,11 +505,14 @@ fn update_lines(installed: &InstalledRelease) -> Vec<String> {
     };
     lines.push(String::new());
     lines.push(format!("Newer release: {}", offer.version));
-    lines.push(
-        route
-            .unwrap_or("to update, run `torlek update` in a terminal: it prints the commands")
-            .to_owned(),
-    );
+    lines.push(match route {
+        Some(route) => route.to_owned(),
+        None if can_upgrade => {
+            "press U to upgrade; `torlek update` in a terminal prints the commands by hand"
+                .to_owned()
+        }
+        None => "to update, run `torlek update` in a terminal: it prints the commands".to_owned(),
+    });
     lines.push(
         "or `torlek update later` (3 days), `torlek update skip`, `torlek update checks off`"
             .to_owned(),

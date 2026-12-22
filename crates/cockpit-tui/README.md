@@ -57,6 +57,10 @@ marked there and `V` opens its notes.
   command's ([decision](../../docs/decisions/2026-12-18-1497-tui-versions.md)).
 - The daemon's release and each session's bundle come from `version-report`, with every
   refresh; a daemon that does not know it names its release through `instruction-catalog`.
+- `U` asks to confirm an upgrade to the release on offer, then runs the installed
+  `torlek upgrade VERSION` on a thread of its own. The upgrade is a unit of its own that outlives
+  this TUI and the daemon; its steps come back in the `upgrade` field of `torlek update status`
+  ([decision](../../docs/decisions/2026-12-22-1497-upgrade-verb.md)).
 - `R` in the details runs the installed `torlek-tui` in this pane, offered only when this one
   is another release.
 
@@ -174,7 +178,7 @@ and when a session opens or closes; the daemon answers whether the window is a p
   and queue pace, an account never read, a row cut to the terminal's width.
 - `tests/coordination.rs`: the card's coordinator grants and inbound message line (#410).
 - `tests/versions.rs` (#1497): the version row and details for equal and differing releases,
-  older sessions and a newer release; `tests/e2e/versions.rs` drives them from an installed
+  older sessions, a newer release and an upgrade from its confirmation to its end; `tests/e2e/versions.rs` drives them from an installed
   bundle with a stand-in `curl`, an install under an open TUI included.
 - `tests/e2e/` (#300): the TUI end to end, the way Playwright drives a browser. A real
   daemon on a scratch home under `/tmp`, `torlek tui` attached in a pane of a test-owned
