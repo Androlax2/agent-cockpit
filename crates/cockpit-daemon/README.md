@@ -369,8 +369,8 @@ runs the retention pass on the Bulk lane. The owner-only `storage-database` requ
 the pass, and with `apply` runs it (`docs/decisions/2026-11-04-406-database-retention.md`).
 
 Turso's checkpoint does not wait for readers: one open read transaction makes it busy, and
-the daemon's own workers read after every commit. So both callers try it up to 8 times over
-about 3 seconds (#1511). One that stays busy is logged; at log level `debug`, Turso's own
+the daemon's own workers read after every commit. So both callers try a busy one again
+for up to 3 seconds (#1511). One that stays busy is logged; at log level `debug`, Turso's own
 `PRAGMA wal_checkpoint failed` line gives the reason.
 
 ## Quota polling (#58)

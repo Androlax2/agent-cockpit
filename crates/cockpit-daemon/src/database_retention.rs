@@ -21,9 +21,10 @@ const RUN_PAGE: u32 = 256;
 const PASS_LIMIT: u64 = 16_384;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 const BACKUPS_DIR: &str = "backups";
-/// Tries of one WAL checkpoint, and the pause after the first busy one; each later pause
-/// doubles, so a checkpoint gives up after 3.2 s of pauses.
-const CHECKPOINT_TRIES: u32 = 8;
+/// How long a busy WAL checkpoint is tried again, the tries included: each one copies the
+/// whole WAL again and holds the writer meanwhile.
+const CHECKPOINT_PATIENCE: Duration = Duration::from_secs(3);
+/// The pause after the first busy try; each later one doubles.
 const FIRST_CHECKPOINT_PAUSE: Duration = Duration::from_millis(25);
 
 /// The owner's `[storage] database_*` and `feed_history_changes` settings.
@@ -75,16 +76,17 @@ fn internal(error: impl std::fmt::Display) -> ProtocolError {
 /// a few milliseconds after every commit and on timers that share their start with this one
 /// (#1511). The writer is free between tries.
 async fn checkpoint_between_reads(database: &Database) -> Result<Checkpoint, cockpit_turso::Error> {
+    let deadline = tokio::time::Instant::now() + CHECKPOINT_PATIENCE;
     let mut pause = FIRST_CHECKPOINT_PAUSE;
-    for _ in 1..CHECKPOINT_TRIES {
+    loop {
         let checkpoint = database.checkpoint().await?;
-        if !checkpoint.is_busy {
+        let next_try = tokio::time::Instant::now() + pause;
+        if !checkpoint.is_busy || next_try > deadline {
             return Ok(checkpoint);
         }
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep_until(next_try).await;
         pause *= 2;
     }
-    database.checkpoint().await
 }
 
 /// Reports, and with `apply` retires, what the owner's policy selects.
@@ -337,7 +339,6 @@ pub(crate) async fn maintain_forever(
             Ok(checkpoint) if checkpoint.is_busy => {
                 tracing::warn!(
                     ?checkpoint,
-                    tries = CHECKPOINT_TRIES,
                     "the WAL checkpoint stayed busy and did not truncate the WAL; retrying next \
                      period (at log level debug, turso_core logs why)"
                 );

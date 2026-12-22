@@ -33,7 +33,7 @@ Issue #406. Decided by Theo on 2026-11-04 (option A for PR 3, the Database line 
 - **Compaction is a WAL checkpoint, not `VACUUM`.** In-place `VACUUM` is experimental in
   Turso and report 04 forbids it. A supervised task runs `PRAGMA wal_checkpoint(TRUNCATE)`
   every `database_maintenance_interval_minutes` (60) and after each applied pass, retrying
-  for about 3 seconds while the daemon's own reads hold the WAL (#1511). Freed
+  for up to 3 seconds while the daemon's own reads hold the WAL (#1511). Freed
   pages are reused, not returned to the filesystem; apparent bytes are not reclaimed space.
 - **Backups are `VACUUM INTO` copies, kept N.** The same task writes
   `state/<profile>/backups/state-<secs>.db` when none exists, when the newest is older than
