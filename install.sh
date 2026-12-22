@@ -180,6 +180,24 @@ verify_archive() {
     verify_members
 }
 
+download_verified() {
+    say "downloading Torlek $tag for linux-$arch"
+    sums=$work/SHA256SUMS
+    archive=$work/$bundle.tar.gz
+    fetch "$downloads/$tag/SHA256SUMS" "$sums" || fail "could not download SHA256SUMS of $tag"
+    fetch "$downloads/$tag/$bundle.tar.gz" "$archive" ||
+        fail "could not download $bundle.tar.gz: does $tag have a linux-$arch archive?"
+    verify_archive
+}
+
+# Whether every file of the archive is in $target with the same content.
+same_as_archive() {
+    tar -xzf "$archive" -C "$work" --no-same-owner
+    tar -tzf "$archive" | grep -v '/$' >"$work/files"
+    (cd "$work" && while IFS= read -r file; do sha256sum -- "$file"; done <files) >"$work/contents"
+    (cd "$library" && sha256sum --check --status "$work/contents") 2>/dev/null
+}
+
 unpack() {
     mkdir -p "$library"
     staging=$(mktemp -d "$library/.staging.XXXXXX")
@@ -235,7 +253,7 @@ main() {
             shift 2
             ;;
         --check | --no-link)
-            [ "$mode" = install ] || fail "--check and --no-link do not go together"
+            [ "$mode" = install ] || [ "$mode" = "${1#--}" ] || fail "--check and --no-link do not go together"
             mode=${1#--}
             shift
             ;;
@@ -330,7 +348,11 @@ main() {
             exit 0
         fi
         if [ "$mode" = no-link ]; then
-            say "Torlek $tag was already unpacked at $target; $link was left as it is"
+            # `torlek upgrade` runs this directory next, so it is checked like a new one.
+            [ -n "$archive" ] || download_verified
+            same_as_archive ||
+                fail "$target differs from the release's archive; move it away, then run this again"
+            say "Torlek $tag was already unpacked at $target and is intact; $link was left as it is"
             exit 0
         fi
         mkdir -p "$bin_dir"
@@ -340,15 +362,7 @@ main() {
         exit 0
     fi
 
-    if [ -z "$archive" ]; then
-        say "downloading Torlek $tag for linux-$arch"
-        sums=$work/SHA256SUMS
-        archive=$work/$bundle.tar.gz
-        fetch "$downloads/$tag/SHA256SUMS" "$sums" || fail "could not download SHA256SUMS of $tag"
-        fetch "$downloads/$tag/$bundle.tar.gz" "$archive" ||
-            fail "could not download $bundle.tar.gz: does $tag have a linux-$arch archive?"
-        verify_archive
-    fi
+    [ -n "$archive" ] || download_verified
 
     if [ "$mode" = check ]; then
         say "verified; installing would unpack Torlek $tag into $target and point $link at it"

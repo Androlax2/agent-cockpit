@@ -421,6 +421,30 @@ class InstallScriptTest(InstallFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_installed(OLDER)
 
+    def test_no_link_refuses_an_unpacked_release_that_differs_from_its_archive(self):
+        self.publish(NEWER, OLDER)
+        self.assertEqual(self.install("--version", NEWER).returncode, 0)
+        self.assertEqual(self.install("--version", OLDER).returncode, 0)
+        planted = self.library / bundle_name(NEWER) / "bin/torlek"
+        planted.write_text("#!/bin/sh\necho planted\n")
+        result = self.install("--no-link", "--version", NEWER)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from the release's archive", result.stderr)
+        self.assert_installed(OLDER)
+
+    def test_no_link_checks_the_checksums_of_a_release_already_unpacked(self):
+        self.publish(NEWER, OLDER)
+        self.assertEqual(self.install("--version", NEWER).returncode, 0)
+        self.assertEqual(self.install("--version", OLDER).returncode, 0)
+        (self.releases / NEWER / "SHA256SUMS").write_text("")
+        result = self.install("--no-link", "--version", NEWER)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_installed(OLDER)
+
+    def test_the_same_mode_given_twice_is_accepted(self):
+        self.publish(NEWER)
+        self.assertEqual(self.install("--check", "--check").returncode, 0)
+
     def test_no_link_creates_no_link_on_a_fresh_home(self):
         self.publish(NEWER)
         self.assertEqual(self.install("--no-link").returncode, 0)

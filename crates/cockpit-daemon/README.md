@@ -77,7 +77,8 @@ not share code.
 file; `torlek-daemon restore FILE [--profile NAME]` puts one back under a new database epoch.
 Neither migrates, and the database's single-opener lock refuses both while a daemon has it open.
 The copy is readable by its owner alone. After a restore cut short, the daemon refuses to start
-until the restore is run again.
+until the restore is run again. A backup that is the state database itself, by any name, or that
+still has a WAL beside it is refused.
 
 ## Sockets (report 17)
 

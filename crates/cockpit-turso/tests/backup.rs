@@ -1,7 +1,8 @@
 //! Online backup, offline restore, and the file staying readable by plain SQLite.
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cockpit_turso::{Database, Error, backup_closed, restore};
@@ -229,6 +230,117 @@ async fn a_restore_cut_short_keeps_the_database_closed_until_it_is_run_again() {
 
     restore(&backup, &path).await.unwrap();
 
+    let restored = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+    assert_eq!(task_titles(&restored).await, ["in the backup"]);
+}
+
+/// A closed database whose last commit is in its WAL alone, as a daemon that stops leaves one.
+async fn closed_with_a_commit_in_the_wal(dir: &Path) -> PathBuf {
+    let path = dir.join("state.db");
+    let database = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+    insert_task(&database, "checkpointed").await;
+    database.checkpoint().await.unwrap();
+    insert_task(&database, "in the WAL alone").await;
+    drop(database);
+    assert!(std::fs::metadata(dir.join("state.db-wal")).unwrap().len() > 0);
+    path
+}
+
+async fn assert_holds_both_commits(path: &Path, after: &str) {
+    let database = Database::open(path, &[TASK_MIGRATIONS]).await.unwrap();
+    assert_eq!(
+        task_titles(&database).await,
+        ["checkpointed", "in the WAL alone"],
+        "{after}"
+    );
+}
+
+#[tokio::test]
+async fn a_database_is_never_restored_from_itself_under_any_name() {
+    type Name = fn(&Path, &Path);
+    let names: [(&str, Name); 3] = [
+        ("itself", |_, _| {}),
+        ("symlink", |path, name| symlink(path, name).unwrap()),
+        ("hard link", |path, name| {
+            std::fs::hard_link(path, name).unwrap()
+        }),
+    ];
+    for (kind, make) in names {
+        let dir = scratch_dir(&format!("restore-self-{}", kind.replace(' ', "-")));
+        let path = closed_with_a_commit_in_the_wal(&dir).await;
+        let named = if kind == "itself" {
+            path.clone()
+        } else {
+            dir.join("named.db")
+        };
+        make(&path, &named);
+
+        let refused = restore(&named, &path).await;
+
+        assert!(
+            matches!(refused, Err(Error::RestoreFromItself { .. })),
+            "{kind}: {refused:?}"
+        );
+        assert_holds_both_commits(&path, kind).await;
+    }
+}
+
+/// A database copied or named while its last commits are in its WAL: the file alone lacks them.
+#[tokio::test]
+async fn a_backup_that_still_has_a_wal_is_not_restored() {
+    let dir = scratch_dir("restore-with-wal");
+    let other = closed_with_a_commit_in_the_wal(&dir).await;
+    let link = dir.join("link.db");
+    symlink(&other, &link).unwrap();
+    let target = scratch_dir("restore-with-wal-target").join("state.db");
+    drop(Database::open(&target, &[TASK_MIGRATIONS]).await.unwrap());
+
+    for backup in [&other, &link] {
+        let refused = restore(backup, &target).await;
+
+        assert!(
+            matches!(refused, Err(Error::CheckpointIncomplete { .. })),
+            "{}: {refused:?}",
+            backup.display()
+        );
+    }
+    assert_holds_both_commits(&other, "the refused backup").await;
+}
+
+/// What an earlier restore left: starting one removes it, so it cannot be the backup too.
+#[tokio::test]
+async fn the_staged_copy_of_an_earlier_restore_is_refused_and_kept() {
+    let dir = scratch_dir("restore-staged");
+    let path = closed_with_a_commit_in_the_wal(&dir).await;
+    let staged = dir.join("state.db.restoring");
+    std::fs::write(&staged, "left behind").unwrap();
+
+    let refused = restore(&staged, &path).await;
+
+    assert!(
+        matches!(refused, Err(Error::RestoreFromItself { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), "left behind");
+}
+
+#[tokio::test]
+async fn a_read_only_backup_is_restored_to_a_database_its_owner_alone_can_write() {
+    let dir = scratch_dir("restore-read-only");
+    let path = dir.join("state.db");
+    let backup = dir.join("backup.db");
+    let database = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+    insert_task(&database, "in the backup").await;
+    database.backup_to(&backup).await.unwrap();
+    drop(database);
+    for mode in [0o400, 0o644] {
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        restore(&backup, &path).await.unwrap();
+
+        let restored = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(restored & 0o777, 0o600, "from {mode:o}: {restored:o}");
+    }
     let restored = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
     assert_eq!(task_titles(&restored).await, ["in the backup"]);
 }
