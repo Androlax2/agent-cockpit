@@ -1,6 +1,6 @@
 # Torlek announces a newer release at most daily and prints the update commands, never runs them
 
-Status: partly superseded by 2026-12-18-1497-tui-versions.md: everything but `torlek tui` not announcing still holds
+Status: partly superseded by 2026-12-22-1497-upgrade-verb.md: everything holds but Torlek only printing the commands, no competing installer, and `torlek tui` not announcing (replaced earlier by [the TUI's versions](2026-12-18-1497-tui-versions.md))
 
 Issue #617. Frequency and reminders decided by Theo on 2026-11-04 (Option A); the rest by the worker.
 

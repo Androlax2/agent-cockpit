@@ -379,6 +379,10 @@ A pre-release's notes compare with the release tag highest in version order belo
 ancestor of its commit, or with the base when there is none. Alpha notes carry a `Known gaps`
 list; beta notes name any upgrade step.
 
+Installed releases upgrade to a new one by running its `install.sh`, `torlek version`,
+`torlek daemon install` and `version-report` (`torlek upgrade`, #1497): a change to any of them
+must still answer the releases before it ([decision](decisions/2026-12-22-1497-upgrade-verb.md)).
+
 Two release texts take their version from the release, so nobody edits them per tag (the
 README's `install.sh` URL is the exception: step 4 of [Cut a release](#cut-a-release)):
 

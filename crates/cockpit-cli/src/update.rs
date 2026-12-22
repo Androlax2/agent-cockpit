@@ -1,18 +1,19 @@
 //! `torlek update`, the update notice (#617) and what the TUI shows (#1497). A newer release
 //! is announced and the owner chooses: update (the exact commands for this installation,
-//! printed, never run), later (postpone the notice three days), skip this version, or turn
+//! printed, or [`upgrade`], which the owner starts), later (postpone the notice three days), skip this version, or turn
 //! automatic checks off.
 //!
 //! A check only asks the release list of the official repository for text. It downloads,
-//! installs, restarts and migrates nothing, on any path: the owner runs the printed commands
-//! themselves, and `torlek daemon install` (the existing way to replace a running daemon)
-//! is the last of them. Decided with the owner on 2026-11-04: check at most once a day, only
+//! installs, restarts and migrates nothing, on any path: only `torlek upgrade VERSION` does,
+//! and the owner may run the printed commands instead, of which `torlek daemon install` (the
+//! existing way to replace a running daemon) is the last. Decided with the owner on 2026-11-04: check at most once a day, only
 //! when an interactive command runs, within 3 seconds, cached; see
 //! `docs/decisions/2026-11-04-617-update-notice.md`. The open TUI checks under the same rules
 //! (`docs/decisions/2026-12-18-1497-tui-versions.md`).
 
 mod release;
 mod state;
+pub(crate) mod upgrade;
 
 use std::ffi::OsString;
 use std::fs;
@@ -236,8 +237,8 @@ pub(crate) fn notice_if_due() {
 }
 
 /// `torlek update status`: the installed release, the newer one that may be shown, how this
-/// installation is updated when `torlek update` has no commands for it, and why any of that
-/// could not be read, as one JSON object. `torlek-tui` runs the installed `torlek` for it
+/// installation is updated when `torlek update` has no commands for it, the last upgrade, and
+/// why any of that could not be read, as one JSON object. `torlek-tui` runs the installed `torlek` for it
 /// (#1497), so a TUI left open across an install reads the new release's answer: add fields,
 /// never rename or remove one.
 fn status() -> Value {
@@ -246,6 +247,7 @@ fn status() -> Value {
         "offer": null,
         "route": null,
         "problem": null,
+        "upgrade": null,
     });
     let installation = match find_installation() {
         Ok(Some(installation)) => installation,
@@ -278,6 +280,10 @@ fn status() -> Value {
                 });
             }
         }
+        Err(problem) => status["problem"] = json!(problem),
+    }
+    match upgrade::status(&installation) {
+        Ok(upgrade) => status["upgrade"] = json!(upgrade),
         Err(problem) => status["problem"] = json!(problem),
     }
     status
@@ -412,7 +418,9 @@ fn update_instructions(installation: &Installation, offer: &Offer) -> String {
         ""
     };
     format!(
-        "to update, run these yourself; nothing has been downloaded or changed:\n\
+        "to update, run `{} upgrade {version}`, which goes back to {} if the new daemon does \
+         not answer\n\
+         or run these yourself; nothing has been downloaded or changed:\n\
          \x20 cd \"$(mktemp -d)\"\n\
          \x20 curl -fLO {REPOSITORY_URL}/releases/download/{tag}/{archive}.tar.gz\n\
          \x20 curl -fLO {REPOSITORY_URL}/releases/download/{tag}/SHA256SUMS\n\
@@ -422,7 +430,9 @@ fn update_instructions(installation: &Installation, offer: &Offer) -> String {
          \x20   ln -sfn ~/.local/lib/torlek/{archive}/bin/torlek ~/.local/bin/torlek\n\
          \x20 torlek daemon install\n\
          the last command replaces the running daemon (stop, then start); agent sessions keep running\n\
-         {alpha_warning}"
+         {alpha_warning}",
+        crate::profile::command(),
+        installed.version,
     )
 }
 

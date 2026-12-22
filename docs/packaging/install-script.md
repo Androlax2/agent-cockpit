@@ -48,7 +48,9 @@ given with `--archive` and `--sums` are checked even when that release is alread
 
 `--no-link` does steps 1 to 5 but leaves `~/.local/bin/torlek` as it is: the release is unpacked
 beside the linked one, which stays installed. A release already unpacked is not trusted for being
-there: its archive is downloaded and verified, and every file must match it.
+there: its archive is downloaded and verified, and every file must match it. `torlek upgrade` of
+earlier releases runs a new release's script this way, so the option and `--version` keep their
+meaning ([decision](../decisions/2026-12-22-1497-upgrade-verb.md)).
 
 ### Layout
 

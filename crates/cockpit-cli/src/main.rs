@@ -150,6 +150,7 @@ const USAGE: &str = "usage: torlek [--profile NAME] VERB ...
        torlek notify away on|off
        torlek version [--all]
        torlek update [status | check | later | skip | checks on|off]
+       torlek upgrade [VERSION]
        torlek daemon install
        torlek todo add TITLE [--project P] [--notes TEXT] [--kind KIND] [--priority 1-6] [--after ID]...
        torlek todo propose TITLE --why TEXT [--project P] [--notes TEXT] [--kind KIND]
@@ -361,6 +362,8 @@ fn main() -> ExitCode {
             code
         }
         [Some("update"), ..] => update::run(&arguments[1..])
+            .unwrap_or_else(|problem| verb_usage_error(&verb_name, problem)),
+        [Some("upgrade"), ..] => update::upgrade::run(&arguments[1..])
             .unwrap_or_else(|problem| verb_usage_error(&verb_name, problem)),
         [Some("tui"), ..] => tui::run(&arguments[1..])
             .unwrap_or_else(|problem| verb_usage_error(&verb_name, problem)),

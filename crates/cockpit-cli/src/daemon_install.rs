@@ -211,6 +211,31 @@ pub(crate) fn systemd_quoted(word: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// The variables a [`systemd_unit`] text holds.
+pub(crate) fn installed_unit_variables(unit: &str) -> Vec<(String, String)> {
+    unit.lines()
+        .filter_map(|line| line.trim().strip_prefix("Environment="))
+        .filter_map(systemd_unquoted)
+        .filter_map(|word| {
+            let (name, value) = word.split_once('=')?;
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// The word [`systemd_quoted`] wrote; `None` for a line it did not write.
+fn systemd_unquoted(quoted: &str) -> Option<String> {
+    let mut escaped = quoted.strip_prefix('"')?.strip_suffix('"')?.chars();
+    let mut word = String::new();
+    while let Some(character) = escaped.next() {
+        word.push(match character {
+            '\\' | '%' => escaped.next()?,
+            other => other,
+        });
+    }
+    Some(word)
+}
+
 fn launchd_agent(
     profile: &Profile,
     daemon: &Path,
@@ -345,4 +370,27 @@ pub(crate) fn utf8(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| format!("{}: not UTF-8", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{installed_unit_variables, systemd_quoted};
+
+    #[test]
+    fn a_units_variables_read_back_as_they_were_written() {
+        let path = r#"/a b:/50%:/quo"te:/back\slash"#;
+        let unit = format!(
+            "[Service]\nEnvironment={}\nEnvironment={}\n",
+            systemd_quoted(&format!("PATH={path}")),
+            systemd_quoted("XDG_STATE_HOME=/state")
+        );
+
+        assert_eq!(
+            installed_unit_variables(&unit),
+            [
+                ("PATH".to_owned(), path.to_owned()),
+                ("XDG_STATE_HOME".to_owned(), "/state".to_owned())
+            ]
+        );
+    }
 }
