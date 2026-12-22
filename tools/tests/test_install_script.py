@@ -403,6 +403,62 @@ class InstallScriptTest(InstallFixture):
         self.assertIn("verified; installing would unpack", result.stdout)
         self.assertFalse((self.home / ".local").exists())
 
+    def test_no_link_unpacks_beside_the_linked_release_and_keeps_the_link(self):
+        self.publish(OLDER)
+        self.assertEqual(self.install().returncode, 0)
+        self.publish(NEWER, OLDER)
+        result = self.install("--no-link", "--version", NEWER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed(OLDER)
+        self.assertTrue((self.library / bundle_name(NEWER) / "bin/torlek").is_file())
+        self.assertNotIn("next:", result.stdout)
+
+    def test_no_link_keeps_the_link_when_the_release_is_already_unpacked(self):
+        self.publish(NEWER, OLDER)
+        self.assertEqual(self.install("--version", NEWER).returncode, 0)
+        self.assertEqual(self.install("--version", OLDER).returncode, 0)
+        result = self.install("--no-link", "--version", NEWER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed(OLDER)
+
+    def test_no_link_refuses_an_unpacked_release_that_differs_from_its_archive(self):
+        self.publish(NEWER, OLDER)
+        self.assertEqual(self.install("--version", NEWER).returncode, 0)
+        self.assertEqual(self.install("--version", OLDER).returncode, 0)
+        planted = self.library / bundle_name(NEWER) / "bin/torlek"
+        planted.write_text("#!/bin/sh\necho planted\n")
+        result = self.install("--no-link", "--version", NEWER)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from the release's archive", result.stderr)
+        self.assert_installed(OLDER)
+
+    def test_no_link_checks_the_checksums_of_a_release_already_unpacked(self):
+        self.publish(NEWER, OLDER)
+        self.assertEqual(self.install("--version", NEWER).returncode, 0)
+        self.assertEqual(self.install("--version", OLDER).returncode, 0)
+        (self.releases / NEWER / "SHA256SUMS").write_text("")
+        result = self.install("--no-link", "--version", NEWER)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_installed(OLDER)
+
+    def test_the_same_mode_given_twice_is_accepted(self):
+        self.publish(NEWER)
+        self.assertEqual(self.install("--check", "--check").returncode, 0)
+
+    def test_no_link_creates_no_link_on_a_fresh_home(self):
+        self.publish(NEWER)
+        self.assertEqual(self.install("--no-link").returncode, 0)
+        self.assertFalse((self.home / ".local/bin").exists())
+
+    def test_no_link_refuses_a_checksum_mismatch_before_unpacking(self):
+        self.publish(NEWER)
+        sums = self.releases / NEWER / "SHA256SUMS"
+        sums.write_text(sums.read_text().replace(release.sha256_of(self.archives[NEWER]), "0" * 64))
+        self.assert_refused(self.install("--no-link"), "integrity check failed")
+
+    def test_check_and_no_link_together_are_refused(self):
+        self.assert_refused(self.install("--check", "--no-link"), "do not go together")
+
     def test_an_archive_member_outside_its_bundle_is_refused(self):
         self.publish(NEWER)
         bundle = bundle_name(NEWER)

@@ -6,6 +6,7 @@
 mod candidate;
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use cockpit_approvals::{Output, RunAsk, RunResult};
@@ -311,6 +312,9 @@ async fn the_daemon_backs_its_database_up_when_it_starts() {
     assert_eq!(report.backups.len(), 1, "{:?}", report.backups);
     assert_eq!(report.backups_kept, 7);
     assert!(report.backups[0].bytes > 0);
+    let taken = &cockpit_turso::backups(&backups).unwrap()[0].path;
+    let mode = std::fs::metadata(taken).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
 }
 
 /// A floor no disk meets: the low-disk guard holds the backup.

@@ -18,7 +18,10 @@ Maintenance (#406): `checkpoint` runs `PRAGMA wal_checkpoint(TRUNCATE)` under th
 named `state-<secs>.db` into a private directory, `backups` lists them newest first and
 `remove_backups_beyond` keeps the newest N and removes partial copies. `write_without_images` is a
 write transaction whose change capture records row ids but no before or after images, so
-retention does not copy what it removes into the change history. In-place `VACUUM` is
+retention does not copy what it removes into the change history. `backup_closed` copies a
+closed database without migrating it, for an upgrade (#1497). Every copy is readable by its
+owner alone. A `restore` cut short keeps the database closed until it is run again, and
+refuses a backup that is its own target or whose last commits are in a WAL. In-place `VACUUM` is
 not offered: it is experimental in Turso (report 04, `../../docs/decisions/2026-11-04-406-database-retention.md`).
 
 ## Dependency edges

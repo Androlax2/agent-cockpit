@@ -4,6 +4,7 @@
 #   curl -fsSL <release>/install.sh | sh                        newest alpha release
 #   curl -fsSL <release>/install.sh | sh -s -- --version vTAG   one published release
 #   sh install.sh --check [--version vTAG]                      verify only, change nothing
+#   sh install.sh --no-link [--version vTAG]                    unpack beside, keep the link
 #
 # It downloads only the release's torlek-vTAG-linux-ARCH.tar.gz and SHA256SUMS, checks the
 # archive against SHA256SUMS (and its build provenance when a logged-in gh is present) before
@@ -37,12 +38,13 @@ fail() {
 
 usage() {
     cat <<'USAGE'
-Usage: install.sh [--version vTAG] [--check]
-       install.sh --version vTAG --archive FILE --sums FILE [--check]
+Usage: install.sh [--version vTAG] [--check | --no-link]
+       install.sh --version vTAG --archive FILE --sums FILE [--check | --no-link]
 
 Installs Torlek into ~/.local/lib/torlek and links ~/.local/bin/torlek, for this user only.
   --version vTAG  a published release, such as v0.1.0-alpha.4 (default: the newest alpha)
   --check         download and verify, report what would change, change nothing
+  --no-link       unpack the release, leave ~/.local/bin/torlek as it is (`torlek upgrade`)
   --archive FILE  use this already downloaded release archive instead of GitHub
   --sums FILE     the SHA256SUMS of the same release, required with --archive
 USAGE
@@ -178,6 +180,24 @@ verify_archive() {
     verify_members
 }
 
+download_verified() {
+    say "downloading Torlek $tag for linux-$arch"
+    sums=$work/SHA256SUMS
+    archive=$work/$bundle.tar.gz
+    fetch "$downloads/$tag/SHA256SUMS" "$sums" || fail "could not download SHA256SUMS of $tag"
+    fetch "$downloads/$tag/$bundle.tar.gz" "$archive" ||
+        fail "could not download $bundle.tar.gz: does $tag have a linux-$arch archive?"
+    verify_archive
+}
+
+# Whether every file of the archive is in $target with the same content.
+same_as_archive() {
+    tar -xzf "$archive" -C "$work" --no-same-owner
+    tar -tzf "$archive" | grep -v '/$' >"$work/files"
+    (cd "$work" && while IFS= read -r file; do sha256sum -- "$file"; done <files) >"$work/contents"
+    (cd "$library" && sha256sum --check --status "$work/contents") 2>/dev/null
+}
+
 unpack() {
     mkdir -p "$library"
     staging=$(mktemp -d "$library/.staging.XXXXXX")
@@ -232,8 +252,9 @@ main() {
             esac
             shift 2
             ;;
-        --check)
-            mode=check
+        --check | --no-link)
+            [ "$mode" = install ] || [ "$mode" = "${1#--}" ] || fail "--check and --no-link do not go together"
+            mode=${1#--}
             shift
             ;;
         -h | --help)
@@ -326,6 +347,14 @@ main() {
             say "Torlek $tag is unpacked at $target; installing would point $link at it"
             exit 0
         fi
+        if [ "$mode" = no-link ]; then
+            # `torlek upgrade` runs this directory next, so it is checked like a new one.
+            [ -n "$archive" ] || download_verified
+            same_as_archive ||
+                fail "$target differs from the release's archive; move it away, then run this again"
+            say "Torlek $tag was already unpacked at $target and is intact; $link was left as it is"
+            exit 0
+        fi
         mkdir -p "$bin_dir"
         ln -sfn "$wanted_link" "$link"
         say "Torlek $tag was already unpacked at $target; $link now points at it"
@@ -333,21 +362,17 @@ main() {
         exit 0
     fi
 
-    if [ -z "$archive" ]; then
-        say "downloading Torlek $tag for linux-$arch"
-        sums=$work/SHA256SUMS
-        archive=$work/$bundle.tar.gz
-        fetch "$downloads/$tag/SHA256SUMS" "$sums" || fail "could not download SHA256SUMS of $tag"
-        fetch "$downloads/$tag/$bundle.tar.gz" "$archive" ||
-            fail "could not download $bundle.tar.gz: does $tag have a linux-$arch archive?"
-        verify_archive
-    fi
+    [ -n "$archive" ] || download_verified
 
     if [ "$mode" = check ]; then
         say "verified; installing would unpack Torlek $tag into $target and point $link at it"
         exit 0
     fi
     unpack
+    if [ "$mode" = no-link ]; then
+        say "unpacked Torlek $tag at $target; $link was left as it is"
+        exit 0
+    fi
     mkdir -p "$bin_dir"
     ln -sfn "$wanted_link" "$link"
     say "installed Torlek $tag at $target; $link points at it"

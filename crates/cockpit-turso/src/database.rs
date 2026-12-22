@@ -42,6 +42,7 @@ impl Database {
     pub async fn open(path: &Path, migration_sets: &[MigrationSet]) -> Result<Database, Error> {
         migrations::validate_migrations(migration_sets)?;
         let opener_lock = lock_for_single_opener(path)?;
+        refuse_unfinished_restore(path)?;
         let turso = open_turso(path).await?;
         let writer = turso.connect()?;
         // Full mode keeps before and after images: the change feed can drop them later, but
@@ -254,6 +255,24 @@ pub(crate) fn lock_for_single_opener(path: &Path) -> Result<File, Error> {
             path: path.to_path_buf(),
         }),
         Err(TryLockError::Error(source)) => Err(Error::io(&lock_path)(source)),
+    }
+}
+
+/// Where a restore over `path` keeps the old WAL until the new file is in place.
+pub(crate) fn replaced_wal_path(path: &Path) -> PathBuf {
+    sibling_path(path, "-wal.replaced")
+}
+
+/// Fails while the WAL a restore set aside is still there: opened without it, the old file
+/// would silently miss its last commits.
+pub(crate) fn refuse_unfinished_restore(path: &Path) -> Result<(), Error> {
+    let replaced_wal = replaced_wal_path(path);
+    match std::fs::symlink_metadata(&replaced_wal) {
+        Ok(_) => Err(Error::RestoreUnfinished {
+            path: path.to_path_buf(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::io(&replaced_wal)(source)),
     }
 }
 

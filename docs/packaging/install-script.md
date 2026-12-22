@@ -46,6 +46,10 @@ their own `/usr/lib/torlek/bin/torlek-sandbox`.
 `--check` does steps 1 to 4 and reports what installing would change, changing nothing. Files
 given with `--archive` and `--sums` are checked even when that release is already installed.
 
+`--no-link` does steps 1 to 5 but leaves `~/.local/bin/torlek` as it is: the release is unpacked
+beside the linked one, which stays installed. A release already unpacked is not trusted for being
+there: its archive is downloaded and verified, and every file must match it.
+
 ### Layout
 
 The README's archive layout (#97): `~/.local/lib/torlek/torlek-vTAG-linux-ARCH` and

@@ -71,6 +71,15 @@ not share code.
    cannot connect until restore finishes. A failed restore closes the early listener and its
    connections.
 
+## Offline backup and restore (#1497)
+
+`torlek-daemon backup FILE [--profile NAME]` copies the profile's closed state database to a new
+file; `torlek-daemon restore FILE [--profile NAME]` puts one back under a new database epoch.
+Neither migrates, and the database's single-opener lock refuses both while a daemon has it open.
+The copy is readable by its owner alone. After a restore cut short, the daemon refuses to start
+until the restore is run again. A backup that is the state database itself, by any name, or that
+still has a WAL beside it is refused.
+
 ## Sockets (report 17)
 
 - `daemon.sock` is host-only: no sandbox may reach it, and its peers are the owner.

@@ -39,6 +39,16 @@ pub enum Error {
     CheckpointIncomplete {
         path: PathBuf,
     },
+    /// The backup to restore over `path` is `path` itself or the copy a restore stages beside
+    /// it: the restore would remove part of what it was given.
+    RestoreFromItself {
+        path: PathBuf,
+    },
+    /// A restore over `path` stopped between setting the old WAL aside and finishing: the
+    /// file may be the old database without its last commits.
+    RestoreUnfinished {
+        path: PathBuf,
+    },
     /// `PRAGMA wal_checkpoint` answered without its result row.
     CheckpointUnreported,
     /// Change capture returned a row this crate cannot interpret.
@@ -103,6 +113,19 @@ impl fmt::Display for Error {
                 "{} still holds frames its database file lacks; stopped before replacing \
                  anything",
                 path.display()
+            ),
+            Error::RestoreFromItself { path } => write!(
+                formatter,
+                "the backup is {} itself, or the copy a restore leaves beside it; name another \
+                 file",
+                path.display()
+            ),
+            Error::RestoreUnfinished { path } => write!(
+                formatter,
+                "a restore over {path} was cut short; run `torlek-daemon restore FILE` again. \
+                 Only if {path}.restoring is gone is the new file in place: removing \
+                 {path}-wal.replaced then finishes the restore too",
+                path = path.display()
             ),
             Error::CheckpointUnreported => {
                 write!(formatter, "the WAL checkpoint returned no result")

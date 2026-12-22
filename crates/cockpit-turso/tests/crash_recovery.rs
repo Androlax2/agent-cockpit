@@ -1,11 +1,13 @@
 //! Crash injection: a process that dies mid-transaction leaves its committed work, none of the
-//! open transaction, a released single-opener lock and a consistent change capture.
+//! open transaction, a released single-opener lock and a consistent change capture. A restore
+//! killed at any moment leaves the old database whole, the backup, or a refusal to open.
 mod common;
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use cockpit_turso::Database;
+use cockpit_turso::{Database, Error, restore};
 use common::{TASK_MIGRATIONS, insert_task, scratch_dir, task_titles};
 
 const CRASH_DATABASE_VARIABLE: &str = "COCKPIT_TURSO_CRASH_DATABASE";
@@ -88,4 +90,80 @@ async fn change_capture_after_a_crash_holds_only_committed_transactions() {
     let next = read.commits_after(revision, 10).await.unwrap();
     assert_eq!(next.len(), 1);
     assert!(next[0].revision > revision);
+}
+
+const RESTORE_TARGET_VARIABLE: &str = "COCKPIT_TURSO_RESTORE_TARGET";
+
+/// Runs only as the child of the restore test: restores `backup.db` beside the target over it.
+#[tokio::test]
+async fn restoring_child() {
+    let Some(target) = std::env::var_os(RESTORE_TARGET_VARIABLE) else {
+        return;
+    };
+    let target = Path::new(&target);
+    restore(&target.with_file_name("backup.db"), target)
+        .await
+        .unwrap();
+}
+
+/// Kills real restores at many moments, half of them as soon as the old WAL is set aside. The
+/// test inside `src/backup.rs` stops one at that step for certain; this one holds whichever
+/// step the kill lands on.
+#[tokio::test]
+async fn a_restore_killed_at_any_moment_never_loses_commits_silently() {
+    for round in 0..24_u64 {
+        let dir = scratch_dir(&format!("restore-killed-{round}"));
+        let path = dir.join("state.db");
+        let database = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+        insert_task(&database, "in the backup").await;
+        database.backup_to(&dir.join("backup.db")).await.unwrap();
+        insert_task(&database, "in the old file").await;
+        database.checkpoint().await.unwrap();
+        insert_task(&database, "in the old WAL alone").await;
+        drop(database);
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["restoring_child", "--exact"])
+            .env(RESTORE_TARGET_VARIABLE, &path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let set_aside = dir.join("state.db-wal.replaced");
+        let started = Instant::now();
+        let kill_after = Duration::from_millis(round * 2);
+        while child.try_wait().unwrap().is_none() {
+            let is_due = if round % 2 == 0 {
+                set_aside.exists()
+            } else {
+                started.elapsed() >= kill_after
+            };
+            if is_due {
+                child.kill().unwrap();
+                break;
+            }
+        }
+        child.wait().unwrap();
+
+        match Database::open(&path, &[TASK_MIGRATIONS]).await {
+            Ok(database) => {
+                let titles = task_titles(&database).await;
+                // Two titles would be the old file without its WAL.
+                assert!(
+                    titles == ["in the backup"] || titles.len() == 3,
+                    "round {round}: {titles:?}"
+                );
+            }
+            Err(Error::RestoreUnfinished { .. }) => {
+                restore(&dir.join("backup.db"), &path).await.unwrap();
+                let restored = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+                assert_eq!(
+                    task_titles(&restored).await,
+                    ["in the backup"],
+                    "round {round}"
+                );
+            }
+            Err(other) => panic!("round {round}: {other}"),
+        }
+    }
 }
