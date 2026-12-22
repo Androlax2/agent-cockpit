@@ -18,6 +18,8 @@ async fn a_checkpoint_truncates_the_wal_and_keeps_every_row() {
     let checkpoint = database.checkpoint().await.unwrap();
 
     assert!(!checkpoint.is_busy, "{checkpoint:?}");
+    assert!(checkpoint.wal_frames.is_some(), "{checkpoint:?}");
+    assert!(checkpoint.checkpointed_frames.is_some());
     assert_eq!(database.file_sizes().unwrap().wal_bytes, 0);
     insert_task(&database, "after").await;
     assert_eq!(

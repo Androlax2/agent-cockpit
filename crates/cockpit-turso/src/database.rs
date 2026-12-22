@@ -141,8 +141,8 @@ impl Database {
         };
         Ok(Checkpoint {
             is_busy: row.get::<i64>(0)? != 0,
-            wal_frames: row.get(1)?,
-            checkpointed_frames: row.get(2)?,
+            wal_frames: row.get::<Option<i64>>(1)?,
+            checkpointed_frames: row.get::<Option<i64>>(2)?,
         })
     }
 
