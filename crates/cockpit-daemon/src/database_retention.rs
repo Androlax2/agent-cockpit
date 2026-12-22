@@ -313,9 +313,9 @@ pub(crate) async fn maintain_forever(
         ticks.tick().await;
         match context.database.checkpoint().await {
             Ok(checkpoint) if checkpoint.is_busy => {
-                tracing::debug!(
+                tracing::warn!(
                     ?checkpoint,
-                    "the WAL checkpoint was busy; the next one finishes it"
+                    "the WAL checkpoint was busy and did not truncate the WAL; retrying next period"
                 );
             }
             Ok(_) => {}

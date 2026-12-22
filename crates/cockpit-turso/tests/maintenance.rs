@@ -18,12 +18,36 @@ async fn a_checkpoint_truncates_the_wal_and_keeps_every_row() {
     let checkpoint = database.checkpoint().await.unwrap();
 
     assert!(!checkpoint.is_busy, "{checkpoint:?}");
+    assert!(checkpoint.wal_frames.is_some(), "{checkpoint:?}");
+    assert!(checkpoint.checkpointed_frames.is_some());
     assert_eq!(database.file_sizes().unwrap().wal_bytes, 0);
     insert_task(&database, "after").await;
     assert_eq!(
         task_titles(&database).await,
         ["one", "two", "three", "after"]
     );
+}
+
+#[tokio::test]
+async fn a_checkpoint_held_by_a_reader_reports_busy_with_unknown_frame_counts() {
+    let dir = scratch_dir("checkpoint-held");
+    let database = Database::open(&dir.join("state.db"), &[TASK_MIGRATIONS])
+        .await
+        .unwrap();
+    insert_task(&database, "before").await;
+    let reader = database.read().await.unwrap();
+    insert_task(&database, "after").await;
+
+    let checkpoint = database.checkpoint().await.unwrap();
+
+    assert!(checkpoint.is_busy, "{checkpoint:?}");
+    assert_eq!(checkpoint.wal_frames, None);
+    assert_eq!(checkpoint.checkpointed_frames, None);
+    assert!(database.file_sizes().unwrap().wal_bytes > 0);
+    drop(reader);
+    let checkpoint = database.checkpoint().await.unwrap();
+    assert!(!checkpoint.is_busy, "{checkpoint:?}");
+    assert_eq!(database.file_sizes().unwrap().wal_bytes, 0);
 }
 
 #[tokio::test]

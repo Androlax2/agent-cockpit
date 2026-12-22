@@ -141,8 +141,8 @@ impl Database {
         };
         Ok(Checkpoint {
             is_busy: row.get::<i64>(0)? != 0,
-            wal_frames: row.get(1)?,
-            checkpointed_frames: row.get(2)?,
+            wal_frames: row.get::<Option<i64>>(1)?,
+            checkpointed_frames: row.get::<Option<i64>>(2)?,
         })
     }
 
@@ -177,13 +177,17 @@ impl std::fmt::Debug for Database {
     }
 }
 
-/// What one [`Database::checkpoint`] did. A busy checkpoint folded what it could; the next
+/// What one [`Database::checkpoint`] did. A busy checkpoint did not truncate the WAL; the next
 /// one finishes it.
+///
+/// Turso 0.8.3 answers a checkpoint that failed (a reader held the WAL, or any pager error)
+/// with `busy = 1` and `NULL` for both counts, and logs the cause at debug level only. The
+/// counts are `None` then: they are unknown, not zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {
     pub is_busy: bool,
-    pub wal_frames: i64,
-    pub checkpointed_frames: i64,
+    pub wal_frames: Option<i64>,
+    pub checkpointed_frames: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
