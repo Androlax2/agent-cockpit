@@ -38,6 +38,32 @@ async fn a_reply_costs_each_kind_of_token_at_its_models_rate() {
 }
 
 #[tokio::test]
+async fn a_reply_of_each_model_released_after_5_5_costs_its_published_price() {
+    // Dollars per million tokens, from the Claude API pricing page (read 2026-12-22):
+    // input, output, cache read, cache write for five minutes, cache write for one hour.
+    let published = [
+        ("claude-opus-5-6", [4.0, 20.0, 0.20, 5.0, 8.0]),
+        ("claude-sonnet-5-6", [2.0, 10.0, 0.10, 2.5, 4.0]),
+        ("claude-fable-5-2", [8.0, 40.0, 0.20, 10.0, 16.0]),
+    ];
+    for (model, [input, output, cache_read, write_5m, write_1h]) in published {
+        let fixture = Fixture::new().await;
+        fixture
+            .archive(vec![reply("m1:r1", MONDAY, model, all_kinds())])
+            .await;
+
+        // A nano-dollar per token is a dollar per million tokens times 1000.
+        let nanos = |dollars: f64| (dollars * 1000.0).round() as u64;
+        let expected = 10 * nanos(input)
+            + 20 * nanos(output)
+            + 300 * nanos(cache_read)
+            + 40 * nanos(write_5m)
+            + 5 * nanos(write_1h);
+        assert_eq!(only_cost_nanos(&fixture).await, expected, "{model}");
+    }
+}
+
+#[tokio::test]
 async fn fast_mode_doubles_the_cost_of_a_reply() {
     let fixture = Fixture::new().await;
     let fast = ReplyTokens {
