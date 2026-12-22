@@ -10,8 +10,8 @@ use cockpit_provider_api::ReplyTokens;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Prices([u64; 5]);
 
-/// The Claude API reference's standard rates, as the legacy cockpit kept them (read
-/// 2026-12-22). A new model is a new row; a reply of a model without one is archived without
+/// The Claude API reference's standard rates, as the legacy cockpit kept them (cached
+/// 2026-10-06; the Opus 5.6, Sonnet 5.6 and Fable 5.2 rows read 2026-12-22). A new model is a new row; a reply of a model without one is archived without
 /// a cost, never with a guessed one.
 const CLAUDE_PRICES: &[(&str, Prices)] = &[
     (
