@@ -53,8 +53,13 @@ const DOWNLOAD_VARIABLES: [&str; 13] = [
     "GH_CONFIG_DIR",
 ];
 
+/// All of the steps before the daemon's stop, downloads included: one that stalls would hold
+/// the lock for good.
+const BEFORE_STOP_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How long a started daemon may take to answer: it restores its sessions first.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(120);
+/// Overrides [`ANSWER_DEADLINE`]; whole seconds.
+const ANSWER_VARIABLE: &str = "TORLEK_UPGRADE_WAIT_SECONDS";
 const ANSWER_PAUSE: Duration = Duration::from_secs(1);
 const REPORT_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -89,44 +94,52 @@ pub(super) fn status(installation: &Installation) -> Result<Option<Value>, Strin
     else {
         return Ok(None);
     };
-    if progress::is_unresolved(&last) {
-        settle(installation, &mut last)?;
+    // A lock that is held is of an upgrade that has just begun, which owns the file now.
+    if progress::is_unresolved(&last)
+        && a_sound_daemon_answers(installation)?
+        && let Ok(_lock) = progress::lock(&lock_path(installation))
+        && let Some(settled) = settle(installation)?
+    {
+        last = settled;
     }
     // An unreadable `update.json` is reported by whoever asks for the offer.
-    let offer = known_offer(installation).ok();
+    let offer = known_offer(installation)
+        .ok()
+        .map(|offer| offer.version.to_string());
     let target = last["to"].as_str().unwrap_or_default();
     let is_current = last["state"] == "running"
         || progress::is_unresolved(&last)
         || target == installation.installed.version.to_string()
-        || offer.is_some_and(|offer| target == offer.version.to_string());
+        || offer.as_deref() == Some(target)
+        || progress::is_refusal_of(&last, offer.as_deref());
     Ok(is_current.then(|| cleaned(last)))
 }
 
-/// Records that a broken upgrade needs its recovery commands no more, once a sound daemon of
-/// the installed release answers: the owner ran them, or the new daemon came up after all. Run
-/// later, the database restore among them would drop everything done since.
-fn settle(installation: &Installation, last: &mut Value) -> Result<(), String> {
+/// Whether the installed release's daemon answers, with a schema it knows.
+fn a_sound_daemon_answers(installation: &Installation) -> Result<bool, String> {
     let installed = installation.installed.version.to_string();
-    let socket = daemon_socket()?;
-    let is_sound = matches!(
-        crate::agent::exchange_within(&socket, Request::VersionReport, REPORT_DEADLINE),
+    Ok(matches!(
+        crate::agent::exchange_within(&daemon_socket()?, Request::VersionReport, REPORT_DEADLINE),
         Ok(Reply::VersionReport { report })
             if report.release == installed && crate::version::is_schema_compatible(&report)
-    );
-    if !is_sound {
-        return Ok(());
-    }
-    // Held by an upgrade that has just begun, which owns the file now.
-    let Ok(_lock) = progress::lock(&lock_path(installation)) else {
-        return Ok(());
+    ))
+}
+
+/// Records, under the lock, that a broken upgrade needs its recovery commands no more, once a
+/// sound daemon answers: the owner ran them, or the new daemon came up after all. Run later,
+/// the database restore among them would drop everything done since.
+fn settle(installation: &Installation) -> Result<Option<Value>, String> {
+    let path = progress_path(installation)?;
+    let Some(mut last) = progress::read_as_holder(&path)? else {
+        return Ok(None);
     };
-    last["recovery"] = json!([]);
-    last["state"] = json!(if last["to"] == installed {
-        "upgraded"
-    } else {
-        "failed"
-    });
-    progress::save(&progress_path(installation)?, last)
+    if progress::is_unresolved(&last) {
+        let is_installed = last["to"] == installation.installed.version.to_string();
+        last["recovery"] = json!([]);
+        last["state"] = json!(if is_installed { "upgraded" } else { "failed" });
+        progress::save(&path, &last)?;
+    }
+    Ok(Some(last))
 }
 
 fn cleaned(value: Value) -> Value {
@@ -160,6 +173,8 @@ struct Plan {
     lock: PathBuf,
     work_dir: PathBuf,
     backup: PathBuf,
+    /// How long a started daemon may take to answer.
+    answer_within: Duration,
 }
 
 fn installation() -> Result<Installation, String> {
@@ -232,7 +247,24 @@ fn plan(version: &str) -> Result<Plan, String> {
         work_dir,
         profile,
         to,
+        answer_within: answer_deadline()?,
     })
+}
+
+fn answer_deadline() -> Result<Duration, String> {
+    match std::env::var_os(ANSWER_VARIABLE) {
+        None => Ok(ANSWER_DEADLINE),
+        Some(text) => text
+            .to_str()
+            .and_then(|seconds| seconds.parse().ok())
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("{ANSWER_VARIABLE} is {text:?}, not a whole number of seconds")),
+    }
+}
+
+/// The transient unit an upgrade of the active profile runs as.
+fn upgrade_unit() -> String {
+    format!("upgrade-{}", crate::profile::active().value.systemd_unit())
 }
 
 fn known_offer(installation: &Installation) -> Result<Offer, String> {
@@ -274,7 +306,9 @@ fn describe() -> Result<(), String> {
         if last["problem"].is_string() {
             outln!("  {}", text("problem"));
         }
-        if last["state"] != "running" {
+        if last["state"] == "running" {
+            outln!("  {}", progress::how_to_end(&upgrade_unit()));
+        } else {
             print_recovery(&last);
         }
     }
@@ -303,13 +337,18 @@ fn print_recovery(last: &Value) {
         .collect();
     if !commands.is_empty() {
         outln!(
-            "  to bring the previous release back, run these; a `restore` among them drops what \
-             changed since the upgrade:"
+            "  to bring the previous release back, run this; a `restore` in it drops what \
+             changed since the upgrade:\n    {}",
+            as_one_command(&commands, "\n    ")
         );
     }
-    for command in commands {
-        outln!("    {command}");
-    }
+}
+
+/// Each command only after the one before it succeeded: the old daemon must not start on a
+/// database whose restore failed.
+fn as_one_command<Text: AsRef<str>>(commands: &[Text], line_break: &str) -> String {
+    let commands: Vec<&str> = commands.iter().map(AsRef::as_ref).collect();
+    commands.join(&format!(" &&{line_break}"))
 }
 
 fn print_alpha_warning(installed: &Installed) {
@@ -322,10 +361,10 @@ fn print_alpha_warning(installed: &Installed) {
 
 /// Starts the upgrade in a unit of its own and returns.
 fn start(plan: &Plan) -> Result<(), String> {
-    if progress::is_locked(&plan.lock)? {
-        return Err(progress::ALREADY_RUNNING.to_owned());
-    }
-    refuse_unresolved_upgrade()?;
+    // The unit asks both again, with the lock it keeps. Refused here, the owner is told now.
+    let lock = progress::lock(&plan.lock)?;
+    refuse_unresolved_upgrade(&installation()?)?;
+    drop(lock);
     // `daemon install` writes its own environment into the unit. The daemon keeps the one it
     // has: this command may run in another shell, or in the TUI's pane.
     let variables = installed_unit_variables(&plan.unit_text);
@@ -335,13 +374,13 @@ fn start(plan: &Plan) -> Result<(), String> {
     command
         .args(["--user", "--collect", "--quiet"])
         // The name refuses a second start of the same profile's.
-        .arg(format!("--unit=upgrade-{}", plan.profile.qualified_name()))
+        .arg(format!("--unit={}", upgrade_unit()))
         .arg(format!("--description=Upgrade Torlek to {}", plan.to));
     for (name, value) in variables {
         command.arg(format!("--setenv={name}={value}"));
     }
     // By name: a proxy's password or a token must not show in the process list.
-    for name in DOWNLOAD_VARIABLES {
+    for name in DOWNLOAD_VARIABLES.into_iter().chain([ANSWER_VARIABLE]) {
         if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
             command.arg(format!("--setenv={name}"));
         }
@@ -351,24 +390,30 @@ fn start(plan: &Plan) -> Result<(), String> {
         .args(["upgrade", "--foreground", &plan.to]);
     checked(&mut command)?;
     outln!(
-        "upgrading {} to {}: `torlek tui` shows each step, and `{} upgrade` the last one",
+        "upgrading {} to {} as {}: `torlek tui` shows each step, and `{} upgrade` the last one",
         plan.from,
         plan.to,
+        upgrade_unit(),
         crate::profile::command()
     );
     Ok(())
 }
 
-/// A new attempt would replace the commands that bring the daemon back with its own outcome.
-fn refuse_unresolved_upgrade() -> Result<(), String> {
-    match status(&installation()?)? {
-        Some(last) if progress::is_unresolved(&last) => Err(format!(
-            "the last upgrade left Torlek without its daemon: `{} upgrade` shows the commands \
-             that bring it back; run them first",
-            crate::profile::command()
-        )),
-        _ => Ok(()),
+/// Under the lock: a new attempt would replace the commands that bring the daemon back with
+/// its own outcome.
+fn refuse_unresolved_upgrade(installation: &Installation) -> Result<(), String> {
+    let last = progress::read_as_holder(&progress_path(installation)?)?;
+    if !last.as_ref().is_some_and(progress::is_unresolved) {
+        return Ok(());
     }
+    if a_sound_daemon_answers(installation)? {
+        return settle(installation).map(drop);
+    }
+    Err(format!(
+        "the last upgrade left Torlek without its daemon: `{} upgrade` shows the commands that \
+         bring it back; run them first",
+        crate::profile::command()
+    ))
 }
 
 /// The daemon's configuration and state must be the ones this command resolves: the backup, the
@@ -411,15 +456,52 @@ fn refuse_other_directories(
 }
 
 /// Holds the lock before anything is resolved: another upgrade may have just moved the link.
+/// Nobody reads what this prints but in the unit's log, so a refusal is recorded too.
 fn upgrade_alone(version: &str) -> Result<(), String> {
-    let _lock = progress::lock(&lock_path(&installation()?))?;
-    upgrade(&plan(version)?)
+    let installation = installation()?;
+    let refused = |problem: String| match record_refusal(&installation, version, &problem) {
+        Ok(()) => Err(problem),
+        Err(also) => Err(format!("{problem}; it could not be recorded: {also}")),
+    };
+    let lock = match progress::lock(&lock_path(&installation)) {
+        Ok(lock) => lock,
+        Err(problem) => return refused(problem),
+    };
+    progress::name_holder(&lock, &upgrade_unit())?;
+    refuse_unresolved_upgrade(&installation)?;
+    match plan(version) {
+        Ok(plan) => upgrade(&plan),
+        Err(problem) => refused(problem),
+    }
+}
+
+/// Leaves the file to an upgrade that writes it, and to one that still needs its recovery
+/// commands.
+fn record_refusal(installation: &Installation, version: &str, problem: &str) -> Result<(), String> {
+    let path = progress_path(installation)?;
+    let last = progress::read(&path, &lock_path(installation))?;
+    if last.is_some_and(|last| last["state"] == "running" || progress::is_unresolved(&last)) {
+        return Ok(());
+    }
+    let offer = known_offer(installation)
+        .ok()
+        .map(|offer| offer.version.to_string());
+    Progress {
+        from: installation.installed.version.to_string(),
+        to: version.to_owned(),
+        step: Step::Start,
+        outcome: Outcome::Failed {
+            problem: problem.to_owned(),
+            recovery: Vec::new(),
+        },
+        if_interrupted: Vec::new(),
+    }
+    .save_refused(&path, offer.as_deref())
 }
 
 /// The upgrade itself. An error means the new release is not running; whether the old one is
 /// again is in `upgrade.json`, and said here.
 fn upgrade(plan: &Plan) -> Result<(), String> {
-    progress::create_private(&plan.work_dir)?;
     let mut journal = Journal::begin(plan)?;
     if let Err(problem) = unpack_beside(plan, &mut journal) {
         return journal.fail(problem, Vec::new());
@@ -491,7 +573,7 @@ impl<'plan> Journal<'plan> {
             format!(
                 "to bring {} back, run:\n  {}",
                 self.plan.from,
-                recovery.join("\n  ")
+                as_one_command(&recovery, "\n  ")
             )
         };
         let step = self.progress.step.describe();
@@ -514,21 +596,27 @@ impl<'plan> Journal<'plan> {
 
 /// Nothing here changes the installed release or its daemon.
 fn unpack_beside(plan: &Plan, journal: &mut Journal<'_>) -> Result<(), String> {
+    let deadline = Instant::now() + BEFORE_STOP_DEADLINE;
+    progress::create_private(&plan.work_dir)?;
     let installer = plan.work_dir.join(INSTALLER);
     let sums = plan.work_dir.join(CHECKSUMS);
-    download(plan, CHECKSUMS, &sums)?;
-    download(plan, INSTALLER, &installer)?;
+    download(plan, CHECKSUMS, &sums, deadline)?;
+    download(plan, INSTALLER, &installer, deadline)?;
     journal.enter(Step::Check);
-    check_installer(plan, &installer, &sums)?;
+    check_installer(plan, &installer, &sums, deadline)?;
     journal.enter(Step::Unpack);
-    checked(
+    checked_by(
+        deadline,
         Command::new("sh")
             .arg(&installer)
             .args(["--version", &format!("v{}", plan.to), "--no-link"])
             .env_remove("TORLEK_INSTALL_ORIGIN"),
     )?;
     // Run once before the daemon stops: a bundle this machine cannot run fails here.
-    let version = checked(Command::new(plan.new_bundle.join("bin/torlek")).arg("version"))?;
+    let version = checked_by(
+        deadline,
+        Command::new(plan.new_bundle.join("bin/torlek")).arg("version"),
+    )?;
     if !version.starts_with(&format!("torlek {} ", plan.to)) {
         return Err(format!(
             "{} is not {}: it says {:?}",
@@ -540,8 +628,9 @@ fn unpack_beside(plan: &Plan, journal: &mut Journal<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn download(plan: &Plan, name: &str, to: &Path) -> Result<(), String> {
-    checked(
+fn download(plan: &Plan, name: &str, to: &Path, deadline: Instant) -> Result<(), String> {
+    checked_by(
+        deadline,
         Command::new("curl")
             .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
             .args(["--fail", "--silent", "--show-error", "--location"])
@@ -557,7 +646,12 @@ fn download(plan: &Plan, name: &str, to: &Path) -> Result<(), String> {
 
 /// Against `SHA256SUMS`, and like `install.sh` does for the archive, against its build
 /// provenance when a logged-in `gh` can.
-fn check_installer(plan: &Plan, installer: &Path, sums: &Path) -> Result<(), String> {
+fn check_installer(
+    plan: &Plan,
+    installer: &Path,
+    sums: &Path,
+    deadline: Instant,
+) -> Result<(), String> {
     let listed =
         fs::read_to_string(sums).map_err(|error| format!("{}: {error}", sums.display()))?;
     let expected = listed_checksum(&listed, INSTALLER)?;
@@ -573,16 +667,12 @@ fn check_installer(plan: &Plan, installer: &Path, sums: &Path) -> Result<(), Str
             "{INSTALLER} has SHA-256 {actual}, {CHECKSUMS} says {expected}"
         ));
     }
-    let can_verify = Command::new("gh")
-        .args(["auth", "status"])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|answer| answer.status.success());
-    if !can_verify {
+    if checked_by(deadline, Command::new("gh").args(["auth", "status"])).is_err() {
         eprintln!("torlek upgrade: provenance not checked: gh is not installed or not logged in");
         return Ok(());
     }
-    checked(
+    checked_by(
+        deadline,
         Command::new("gh")
             .args(["attestation", "verify"])
             .arg(installer)
@@ -628,6 +718,7 @@ fn switch_over(plan: &Plan, journal: &mut Journal<'_>) -> Result<(), String> {
 }
 
 /// The old release, its database and its daemon, whatever `failed_at` had done of the switch.
+/// A step that fails ends it: above all, the old daemon never starts after a failed restore.
 fn roll_back(plan: &Plan, failed_at: Step) -> Result<(), String> {
     systemctl("stop", &plan.unit)?;
     // A new daemon that kept exiting used up the unit's start limit; the old one needs a start.
@@ -741,17 +832,14 @@ fn daemon_socket() -> Result<PathBuf, String> {
 
 fn wait_for_daemon(plan: &Plan, release: &str) -> Result<(), String> {
     let socket = daemon_socket()?;
-    wait_for_release(
-        release,
-        ANSWER_DEADLINE,
-        ANSWER_PAUSE,
-        || match crate::agent::exchange_within(&socket, Request::VersionReport, REPORT_DEADLINE) {
+    wait_for_release(release, plan.answer_within, ANSWER_PAUSE, || {
+        match crate::agent::exchange_within(&socket, Request::VersionReport, REPORT_DEADLINE) {
             Ok(Reply::VersionReport { report }) => Asked::Report(report),
             Ok(other) => Asked::NotYet(format!("it answered {other:?}")),
             Err(_) if systemctl("is-failed", &plan.unit).is_ok() => Asked::GaveUp,
             Err(error) => Asked::NotYet(error.to_string()),
-        },
-    )
+        }
+    })
 }
 
 /// Asks until a daemon of `release` answers with a schema it knows.
@@ -832,16 +920,57 @@ fn forget_older_backups(plan: &Plan) {
 /// Runs `command` to its end and returns what it printed; its failure carries its last words.
 fn checked(command: &mut Command) -> Result<String, String> {
     let program = command.get_program().to_string_lossy().into_owned();
+    finished(&program, command).map_err(|(_, problem)| problem)
+}
+
+/// [`checked`], with `command` and every program it started killed at `deadline`.
+fn checked_by(deadline: Instant, command: &Command) -> Result<String, String> {
+    const TIMED_OUT: i32 = 124;
+    // `timeout 0` would not limit it at all.
+    let seconds = deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs()
+        .max(1);
+    let mut limited = Command::new("timeout");
+    limited
+        .args(["-k", "10", &seconds.to_string()])
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => limited.env(name, value),
+            None => limited.env_remove(name),
+        };
+    }
+    let program = command.get_program().to_string_lossy();
+    finished(&program, &mut limited).map_err(|(code, problem)| {
+        if code == Some(TIMED_OUT) {
+            format!(
+                "{program} did not finish: the steps before the daemon's stop may take {} \
+                 minutes together",
+                BEFORE_STOP_DEADLINE.as_secs() / 60
+            )
+        } else {
+            problem
+        }
+    })
+}
+
+/// Its failure is the exit code and what the owner is told.
+fn finished(program: &str, command: &mut Command) -> Result<String, (Option<i32>, String)> {
     let output = command
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
+        .map_err(|error| (None, format!("cannot run {program}: {error}")))?;
     let said = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return Err(format!(
-            "{program} failed ({}): {}",
-            output.status,
-            last_words(&said)
+        return Err((
+            output.status.code(),
+            format!(
+                "{program} failed ({}): {}",
+                output.status,
+                last_words(&said)
+            ),
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())

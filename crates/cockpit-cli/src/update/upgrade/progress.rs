@@ -3,17 +3,18 @@
 //! for the TUI, which so follows an upgrade across the daemon's restart and its own.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 pub(super) const PROGRESS_FILE: &str = "upgrade.json";
-pub(super) const ALREADY_RUNNING: &str = "an upgrade is already running";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
+    /// Its unit runs, and has not checked yet that it may upgrade.
+    Start,
     Download,
     Check,
     Unpack,
@@ -30,6 +31,7 @@ impl Step {
     /// than the one that wrote it, so a name is never changed.
     fn name(self) -> &'static str {
         match self {
+            Self::Start => "start",
             Self::Download => "download",
             Self::Check => "check",
             Self::Unpack => "unpack",
@@ -44,6 +46,7 @@ impl Step {
 
     pub(super) fn describe(self) -> &'static str {
         match self {
+            Self::Start => "starting",
             Self::Download => "downloading the release's installer",
             Self::Check => "checking the installer against SHA256SUMS",
             Self::Unpack => "downloading, checking and unpacking the release",
@@ -101,15 +104,38 @@ impl Progress {
     pub(super) fn save(&self, path: &Path) -> Result<(), String> {
         save(path, &self.to_value())
     }
+
+    /// An upgrade refused before it began, with the release then `on_offer`: its own may be
+    /// no longer.
+    pub(super) fn save_refused(&self, path: &Path, on_offer: Option<&str>) -> Result<(), String> {
+        let mut refused = self.to_value();
+        refused[ON_OFFER] = json!(on_offer);
+        save(path, &refused)
+    }
+}
+
+const ON_OFFER: &str = "on_offer";
+
+/// Whether `progress` is of an upgrade refused while `on_offer` was the release on offer.
+pub(super) fn is_refusal_of(progress: &Value, on_offer: Option<&str>) -> bool {
+    progress
+        .get(ON_OFFER)
+        .is_some_and(|recorded| recorded.as_str() == on_offer)
 }
 
 /// Written by whoever holds the lock, and renamed into place, so a reader never sees half a
-/// file.
+/// file. On disk when it returns: after a power cut it holds the way back.
 pub(super) fn save(path: &Path, progress: &Value) -> Result<(), String> {
     let named = |error: std::io::Error| format!("{}: {error}", path.display());
     let partial = path.with_extension("json.new");
-    fs::write(&partial, format!("{progress:#}\n")).map_err(named)?;
-    fs::rename(&partial, path).map_err(named)
+    let mut file = File::create(&partial).map_err(named)?;
+    writeln!(file, "{progress:#}").map_err(named)?;
+    file.sync_all().map_err(named)?;
+    fs::rename(&partial, path).map_err(named)?;
+    let directory = path.parent().expect("a file in the state directory");
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(named)
 }
 
 /// Whether it ended without a release's daemon back in place: `recovery` holds the commands.
@@ -131,6 +157,11 @@ pub(super) fn read(path: &Path, lock: &Path) -> Result<Option<Value>, String> {
         return Ok(Some(progress));
     }
     // It may have ended between the read and the look at the lock.
+    read_as_holder(path)
+}
+
+/// [`read`] for who holds the lock: whatever says it runs was cut short.
+pub(super) fn read_as_holder(path: &Path) -> Result<Option<Value>, String> {
     let Some(mut progress) = parse(path)? else {
         return Ok(None);
     };
@@ -163,7 +194,7 @@ fn parse(path: &Path) -> Result<Option<Value>, String> {
 }
 
 /// Whether an upgrade holds `lock`.
-pub(super) fn is_locked(lock: &Path) -> Result<bool, String> {
+fn is_locked(lock: &Path) -> Result<bool, String> {
     let file = match File::open(lock) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -197,7 +228,28 @@ pub(super) fn lock(path: &Path) -> Result<File, String> {
             Err(TryLockError::Error(error)) => return Err(named(error)),
         }
     }
-    Err(ALREADY_RUNNING.to_owned())
+    let unit = fs::read_to_string(path).unwrap_or_default();
+    Err(match unit.trim() {
+        "" => "an upgrade is already running".to_owned(),
+        unit => format!(
+            "an upgrade is already running, as {unit}: {}",
+            how_to_end(unit)
+        ),
+    })
+}
+
+/// Names the unit that upgrades under the lock `file`, for whoever the lock refuses.
+pub(super) fn name_holder(mut file: &File, unit: &str) -> Result<(), String> {
+    file.set_len(0)
+        .and_then(|()| file.write_all(unit.as_bytes()))
+        .map_err(|error| format!("cannot write the upgrade lock: {error}"))
+}
+
+pub(super) fn how_to_end(unit: &str) -> String {
+    format!(
+        "until it stops the daemon it has changed nothing, and `systemctl --user stop {unit}` \
+         ends it"
+    )
 }
 
 /// Creates `directory` for the owner alone.

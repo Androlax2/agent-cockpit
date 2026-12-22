@@ -153,7 +153,7 @@ impl Home {
         );
     }
 
-    /// Publishes `NEW`, whose daemon `answers`, `gives-up` (its unit fails) or is
+    /// Publishes `NEW`, whose daemon `answers`, `gives-up` (its unit fails), is `silent` or is
     /// `incompatible` (it reports a newer schema than it knows).
     fn publish(&self, new_daemon: &str) {
         fs::write(self.path("new-daemon"), new_daemon).unwrap();
@@ -221,7 +221,7 @@ impl Home {
             for stream in listener.incoming() {
                 let text = fs::read_to_string(&running).unwrap_or_default();
                 if let Some((behaviour, release)) = text.trim().split_once(' ')
-                    && behaviour != "gives-up"
+                    && !["gives-up", "silent"].contains(&behaviour)
                 {
                     answer(stream.unwrap(), release, behaviour == "incompatible");
                 }
@@ -268,6 +268,15 @@ impl Home {
             .to_string(),
         )
         .unwrap();
+    }
+
+    /// The lock as the upgrade of `unit` holds it, until the file is dropped.
+    fn hold_the_lock_as(&self, unit: &str) -> fs::File {
+        let path = self.path(".local/lib/torlek/.upgrade.lock");
+        fs::write(&path, unit).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        file.lock().unwrap();
+        file
     }
 
     fn text(&self, below: &str) -> String {
@@ -493,6 +502,66 @@ fn a_new_daemon_that_does_not_stay_up_is_rolled_back() {
 }
 
 #[test]
+fn a_new_daemon_that_runs_without_answering_is_rolled_back_at_the_deadline() {
+    let home = Home::new();
+    home.publish("silent");
+
+    let started = home
+        .command(&["upgrade", NEW])
+        .env("TORLEK_UPGRADE_WAIT_SECONDS", "2")
+        .output()
+        .unwrap();
+
+    assert!(started.status.success(), "{}", stderr(&started));
+    let progress = status(&home)["upgrade"].clone();
+    assert_eq!(progress["state"], "failed", "{progress}");
+    let problem = progress["problem"].as_str().unwrap();
+    assert!(
+        problem.contains("did not answer within 2 seconds"),
+        "{problem}"
+    );
+    assert_eq!(progress["recovery"], json!([]), "{progress}");
+    home.assert_old_release_runs();
+}
+
+#[test]
+fn a_wait_that_is_not_a_number_of_seconds_starts_no_upgrade() {
+    let home = Home::new();
+
+    let refused = home
+        .command(&["upgrade", NEW])
+        .env("TORLEK_UPGRADE_WAIT_SECONDS", "2m")
+        .output()
+        .unwrap();
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("TORLEK_UPGRADE_WAIT_SECONDS"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(home.text("units"), "");
+}
+
+/// The real `timeout`, with the deadline of the steps before the stop cut to a second.
+#[test]
+fn a_download_that_stalls_ends_the_upgrade_before_the_daemon_stops() {
+    let home = Home::new();
+    let curl = fs::read_to_string(home.path("stand-ins/curl")).unwrap();
+    home.stand_in(
+        "curl",
+        &format!("case \"$*\" in *.tar.gz*) exec sleep 600 ;; esac\n{curl}"),
+    );
+    home.stand_in("timeout", "shift 3\nexec /usr/bin/timeout -k 1 1 \"$@\"");
+
+    let progress = home.upgrade();
+
+    let problem = progress["problem"].as_str().unwrap();
+    assert!(problem.contains("did not finish"), "{problem}");
+    home.assert_failed_before_the_daemon_stopped(&progress, "unpack");
+}
+
+#[test]
 fn a_new_daemon_with_an_incompatible_schema_is_rolled_back() {
     assert_rolls_back("incompatible", "schema");
 }
@@ -537,6 +606,38 @@ fn a_rollback_that_fails_too_names_the_commands_that_recover() {
             format!("{}/bin/torlek --profile dev daemon install", old.display()),
         ]
     );
+    // Stopped, and not started again on a database whose restore failed.
+    assert_eq!(home.text("running"), "");
+    // The link was left on the new release, which is a stand-in here.
+    let old_torlek = old.join("bin/torlek");
+    fs::remove_file(home.path(".local/bin/torlek")).unwrap();
+    symlink(old_torlek, home.path(".local/bin/torlek")).unwrap();
+    let described = stdout(&home.torlek(&["upgrade"]));
+    assert!(
+        described.contains(&recovery.join(" &&\n    ")),
+        "one failing stops the rest: {described}"
+    );
+}
+
+#[test]
+fn an_upgrade_tried_again_uses_the_unpacked_release_only_while_it_matches_its_archive() {
+    let home = Home::new();
+    home.publish("gives-up");
+    assert_eq!(home.upgrade()["step"], "answer");
+
+    assert_eq!(home.upgrade()["step"], "answer", "intact: unpacked again");
+    home.script(&home.bundle(NEW).join("bin/torlek"), "echo planted");
+    let progress = home.upgrade();
+
+    assert_eq!(progress["step"], "unpack", "{progress}");
+    assert!(
+        progress["problem"]
+            .as_str()
+            .unwrap()
+            .contains("differs from the release's archive"),
+        "{progress}"
+    );
+    home.assert_old_release_runs();
 }
 
 #[test]
@@ -667,14 +768,65 @@ fn an_upgrade_that_died_is_interrupted_and_one_that_holds_the_lock_runs() {
     assert_eq!(died["state"], "interrupted");
     assert_eq!(died["recovery"], recovery);
 
-    let lock = fs::File::create(home.path(".local/lib/torlek/.upgrade.lock")).unwrap();
-    lock.lock().unwrap();
+    let _lock = home.hold_the_lock_as("upgrade-torlek-dev.service");
     assert_eq!(status(&home)["upgrade"]["state"], "running");
     let refused = home.torlek(&["upgrade", NEW]);
     assert!(
         stderr(&refused).contains("already running"),
         "{}",
         stderr(&refused)
+    );
+    for told in [stderr(&refused), stdout(&home.torlek(&["upgrade"]))] {
+        assert!(
+            told.contains("systemctl --user stop upgrade-torlek-dev.service"),
+            "how to end one that hangs: {told}"
+        );
+    }
+}
+
+#[test]
+fn a_unit_that_finds_another_upgrade_running_says_so_in_the_record() {
+    let home = Home::new();
+    let _lock = home.hold_the_lock_as("upgrade-torlek.service");
+
+    let refused = home.torlek(&["upgrade", "--foreground", NEW]);
+
+    assert!(!refused.status.success());
+    let shown = status(&home)["upgrade"].clone();
+    assert_eq!(shown["state"], "failed", "{shown}");
+    assert_eq!(shown["step"], "start", "{shown}");
+    let problem = shown["problem"].as_str().unwrap();
+    assert!(problem.contains("upgrade-torlek.service"), "{problem}");
+    home.assert_old_release_runs();
+}
+
+#[test]
+fn a_unit_that_finds_another_upgrade_running_keeps_the_record_that_one_writes() {
+    let home = Home::new();
+    home.leave_cut_short(NEW, &json!([]));
+    let written = home.text("state/torlek-dev/upgrade.json");
+    let _lock = home.hold_the_lock_as("upgrade-torlek-dev.service");
+
+    home.torlek(&["upgrade", "--foreground", NEW]);
+
+    assert_eq!(home.text("state/torlek-dev/upgrade.json"), written);
+}
+
+/// As when `torlek update check` finds a newer release while the unit starts.
+#[test]
+fn a_unit_whose_release_is_no_longer_on_offer_says_so_in_the_record() {
+    let home = Home::new();
+
+    let refused = home.torlek(&["upgrade", "--foreground", "0.1.0-alpha.2"]);
+
+    assert!(!refused.status.success());
+    let shown = status(&home)["upgrade"].clone();
+    assert_eq!(shown["state"], "failed", "{shown}");
+    assert_eq!(shown["to"], "0.1.0-alpha.2", "{shown}");
+    let problem = shown["problem"].as_str().unwrap();
+    assert!(
+        problem.contains("not the newer release on offer"),
+        "{problem}"
     );
 }
 
@@ -721,6 +873,12 @@ fn an_unresolved_upgrade_is_shown_whatever_is_on_offer_and_blocks_another() {
         stderr(&refused)
     );
     assert_eq!(home.text("units"), "");
+    assert_eq!(status(&home)["upgrade"]["recovery"], recovery);
+
+    let refused = home.torlek(&["upgrade", "--foreground", NEW]);
+
+    assert!(!refused.status.success());
+    assert_eq!(home.text("events"), "");
     assert_eq!(status(&home)["upgrade"]["recovery"], recovery);
 }
 
