@@ -3,7 +3,7 @@ mod common;
 
 use std::process::Command;
 
-use cockpit_turso::{Database, Error, restore};
+use cockpit_turso::{Database, Error, backup_closed, restore};
 use common::{TASK_MIGRATIONS, insert_task, scratch_dir, task_titles};
 
 #[tokio::test]
@@ -145,4 +145,46 @@ async fn a_closed_state_file_opens_with_plain_sqlite3() {
         String::from_utf8(output.stdout).unwrap(),
         "ok\nreadable by sqlite3\n"
     );
+}
+
+#[tokio::test]
+async fn a_closed_database_is_backed_up_without_knowing_its_migrations() {
+    let dir = scratch_dir("backup-closed");
+    let path = dir.join("state.db");
+    let backup = dir.join("backup.db");
+    let database = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+    insert_task(&database, "kept").await;
+    drop(database);
+
+    backup_closed(&path, &backup).await.unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    restore(&backup, &path).await.unwrap();
+    let restored = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+    assert_eq!(task_titles(&restored).await, ["kept"]);
+}
+
+#[tokio::test]
+async fn an_offline_backup_of_an_open_database_is_refused() {
+    let dir = scratch_dir("backup-closed-open");
+    let path = dir.join("state.db");
+    let _open = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+
+    let refused = backup_closed(&path, &dir.join("backup.db")).await;
+
+    assert!(
+        matches!(refused, Err(Error::AlreadyOpen { .. })),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_offline_backup_of_a_missing_database_creates_nothing() {
+    let dir = scratch_dir("backup-closed-missing");
+    let path = dir.join("absent.db");
+
+    let refused = backup_closed(&path, &dir.join("absent-backup.db")).await;
+
+    assert!(matches!(refused, Err(Error::Io { .. })), "{refused:?}");
+    assert!(!path.exists() && !dir.join("absent.db.lock").exists());
 }

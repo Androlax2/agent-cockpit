@@ -1,6 +1,6 @@
 //! The state database's infrastructure: one Turso file in SQLite-compatible mode with change
 //! capture on, a single opener, write and read transactions, the ordered migration runner,
-//! online backup and offline restore. Capabilities own their queries and migrations; they
+//! online and offline backup, and offline restore. Capabilities own their queries and migrations; they
 //! receive a [`WriteTransaction`] or [`ReadTransaction`] and run SQL through [`sql`].
 
 mod backup;
@@ -9,7 +9,7 @@ mod database;
 mod error;
 mod migrations;
 
-pub use backup::{Backup, backups, remove_backups_beyond, restore};
+pub use backup::{Backup, backup_closed, backups, remove_backups_beyond, restore};
 pub use changes::{Change, ChangeKind, Commit};
 pub use database::{Checkpoint, Database, FileSizes, ReadTransaction, WriteTransaction};
 pub use error::Error;

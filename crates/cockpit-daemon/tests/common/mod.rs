@@ -203,7 +203,16 @@ impl TestHome {
 
     /// Runs the daemon expecting it to exit on its own.
     pub fn run_to_exit(&self) -> Output {
-        let child = self.command().spawn().expect("the daemon binary runs");
+        self.run_with(&[])
+    }
+
+    /// Runs the daemon's program with `arguments`, expecting it to exit on its own.
+    pub fn run_with(&self, arguments: &[&str]) -> Output {
+        let child = self
+            .command()
+            .args(arguments)
+            .spawn()
+            .expect("the daemon binary runs");
         let (done, exited) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = done.send(child.wait_with_output());

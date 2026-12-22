@@ -10,25 +10,7 @@ impl Database {
     /// stays open for writes (`VACUUM INTO`, SQLite's online-backup statement). Never
     /// overwrites: an existing destination fails with [`Error::DestinationExists`].
     pub async fn backup_to(&self, destination: &Path) -> Result<(), Error> {
-        refuse_existing(destination)?;
-        // The copy is written under a private name and linked into place, so a half-written
-        // backup never appears at `destination` and the link, not a check, refuses a file
-        // created there meanwhile.
-        let partial = sibling_path(destination, &format!(".partial-{}", new_epoch()));
-        let quoted_partial = path_text(&partial)?.replace('\'', "''");
-        let written = self
-            .connect()?
-            .execute(format!("VACUUM INTO '{quoted_partial}'"), ())
-            .await;
-        let linked = written.map_err(Error::from).and_then(|_| {
-            refuse_unfolded_wal(&partial)?;
-            sync_file(&partial)?;
-            link_new(&partial, destination)
-        });
-        remove_if_present(&partial)?;
-        remove_if_present(&sibling_path(&partial, "-wal"))?;
-        linked?;
-        sync_file(&parent_directory(destination))
+        copy_into(&self.connect()?, destination).await
     }
 
     /// Takes a backup named for `taken_at` (seconds since the Unix epoch) in `directory`,
@@ -49,6 +31,38 @@ impl Database {
             bytes,
         })
     }
+}
+
+/// [`Database::backup_to`] for a closed database: applies no migration, so any release's
+/// schema is copied as it is. Refuses while a `Database` holds `source`, and a `source` that
+/// does not exist.
+pub async fn backup_closed(source: &Path, destination: &Path) -> Result<(), Error> {
+    // Opening would create a missing database, and the lock file beside it.
+    std::fs::metadata(source).map_err(Error::io(source))?;
+    let _opener_lock = lock_for_single_opener(source)?;
+    let closed = open_turso(source).await?;
+    copy_into(&closed.connect()?, destination).await
+}
+
+async fn copy_into(connection: &turso::Connection, destination: &Path) -> Result<(), Error> {
+    refuse_existing(destination)?;
+    // The copy is written under a private name and linked into place, so a half-written
+    // backup never appears at `destination` and the link, not a check, refuses a file
+    // created there meanwhile.
+    let partial = sibling_path(destination, &format!(".partial-{}", new_epoch()));
+    let quoted_partial = path_text(&partial)?.replace('\'', "''");
+    let written = connection
+        .execute(format!("VACUUM INTO '{quoted_partial}'"), ())
+        .await;
+    let linked = written.map_err(Error::from).and_then(|_| {
+        refuse_unfolded_wal(&partial)?;
+        sync_file(&partial)?;
+        link_new(&partial, destination)
+    });
+    remove_if_present(&partial)?;
+    remove_if_present(&sibling_path(&partial, "-wal"))?;
+    linked?;
+    sync_file(&parent_directory(destination))
 }
 
 /// One backup [`Database::backup_into`] took: `state-<seconds>.db` in its directory.

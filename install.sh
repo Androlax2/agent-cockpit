@@ -4,6 +4,7 @@
 #   curl -fsSL <release>/install.sh | sh                        newest alpha release
 #   curl -fsSL <release>/install.sh | sh -s -- --version vTAG   one published release
 #   sh install.sh --check [--version vTAG]                      verify only, change nothing
+#   sh install.sh --no-link [--version vTAG]                    unpack beside, keep the link
 #
 # It downloads only the release's torlek-vTAG-linux-ARCH.tar.gz and SHA256SUMS, checks the
 # archive against SHA256SUMS (and its build provenance when a logged-in gh is present) before
@@ -37,12 +38,13 @@ fail() {
 
 usage() {
     cat <<'USAGE'
-Usage: install.sh [--version vTAG] [--check]
-       install.sh --version vTAG --archive FILE --sums FILE [--check]
+Usage: install.sh [--version vTAG] [--check | --no-link]
+       install.sh --version vTAG --archive FILE --sums FILE [--check | --no-link]
 
 Installs Torlek into ~/.local/lib/torlek and links ~/.local/bin/torlek, for this user only.
   --version vTAG  a published release, such as v0.1.0-alpha.4 (default: the newest alpha)
   --check         download and verify, report what would change, change nothing
+  --no-link       unpack the release, leave ~/.local/bin/torlek as it is (`torlek upgrade`)
   --archive FILE  use this already downloaded release archive instead of GitHub
   --sums FILE     the SHA256SUMS of the same release, required with --archive
 USAGE
@@ -232,8 +234,9 @@ main() {
             esac
             shift 2
             ;;
-        --check)
-            mode=check
+        --check | --no-link)
+            [ "$mode" = install ] || fail "--check and --no-link do not go together"
+            mode=${1#--}
             shift
             ;;
         -h | --help)
@@ -326,6 +329,10 @@ main() {
             say "Torlek $tag is unpacked at $target; installing would point $link at it"
             exit 0
         fi
+        if [ "$mode" = no-link ]; then
+            say "Torlek $tag was already unpacked at $target; $link was left as it is"
+            exit 0
+        fi
         mkdir -p "$bin_dir"
         ln -sfn "$wanted_link" "$link"
         say "Torlek $tag was already unpacked at $target; $link now points at it"
@@ -348,6 +355,10 @@ main() {
         exit 0
     fi
     unpack
+    if [ "$mode" = no-link ]; then
+        say "unpacked Torlek $tag at $target; $link was left as it is"
+        exit 0
+    fi
     mkdir -p "$bin_dir"
     ln -sfn "$wanted_link" "$link"
     say "installed Torlek $tag at $target; $link points at it"
