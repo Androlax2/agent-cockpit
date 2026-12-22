@@ -121,6 +121,9 @@ fn rotation_removes_what_an_interrupted_backup_left() {
     ] {
         std::fs::write(dir.join(name), name).unwrap();
     }
+    let unlinked = dir.join("state-9.db.partial-123-46");
+    std::fs::create_dir(&unlinked).unwrap();
+    std::fs::write(unlinked.join("copy.db"), "half a copy").unwrap();
 
     remove_backups_beyond(&dir, 1).unwrap();
 

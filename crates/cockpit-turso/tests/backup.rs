@@ -1,6 +1,7 @@
 //! Online backup, offline restore, and the file staying readable by plain SQLite.
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use cockpit_turso::{Database, Error, backup_closed, restore};
@@ -187,4 +188,47 @@ async fn an_offline_backup_of_a_missing_database_creates_nothing() {
 
     assert!(matches!(refused, Err(Error::Io { .. })), "{refused:?}");
     assert!(!path.exists() && !dir.join("absent.db.lock").exists());
+}
+
+/// The copy may go to a directory others can read, unlike the state directory.
+#[tokio::test]
+async fn an_offline_backup_is_readable_by_its_owner_alone() {
+    let dir = scratch_dir("backup-closed-mode");
+    let path = dir.join("state.db");
+    let backup = dir.join("backup.db");
+    drop(Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap());
+
+    backup_closed(&path, &backup).await.unwrap();
+
+    let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
+/// The state a restore killed after setting the old WAL aside leaves.
+#[tokio::test]
+async fn a_restore_cut_short_keeps_the_database_closed_until_it_is_run_again() {
+    let dir = scratch_dir("restore-cut-short");
+    let path = dir.join("state.db");
+    let backup = dir.join("backup.db");
+    let database = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+    insert_task(&database, "in the backup").await;
+    database.backup_to(&backup).await.unwrap();
+    drop(database);
+    std::fs::write(dir.join("state.db-wal.replaced"), "old frames").unwrap();
+
+    let opened = Database::open(&path, &[TASK_MIGRATIONS]).await;
+    assert!(
+        matches!(opened, Err(Error::RestoreUnfinished { .. })),
+        "opened without its WAL"
+    );
+    let copied = backup_closed(&path, &dir.join("again.db")).await;
+    assert!(
+        matches!(copied, Err(Error::RestoreUnfinished { .. })),
+        "{copied:?}"
+    );
+
+    restore(&backup, &path).await.unwrap();
+
+    let restored = Database::open(&path, &[TASK_MIGRATIONS]).await.unwrap();
+    assert_eq!(task_titles(&restored).await, ["in the backup"]);
 }

@@ -39,6 +39,11 @@ pub enum Error {
     CheckpointIncomplete {
         path: PathBuf,
     },
+    /// A restore over `path` stopped between setting the old WAL aside and finishing: the
+    /// file may be the old database without its last commits.
+    RestoreUnfinished {
+        path: PathBuf,
+    },
     /// `PRAGMA wal_checkpoint` answered without its result row.
     CheckpointUnreported,
     /// Change capture returned a row this crate cannot interpret.
@@ -102,6 +107,11 @@ impl fmt::Display for Error {
                 formatter,
                 "{} still holds frames its database file lacks; stopped before replacing \
                  anything",
+                path.display()
+            ),
+            Error::RestoreUnfinished { path } => write!(
+                formatter,
+                "a restore over {} was cut short; run the restore again",
                 path.display()
             ),
             Error::CheckpointUnreported => {

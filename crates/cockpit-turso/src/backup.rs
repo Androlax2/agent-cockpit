@@ -1,8 +1,11 @@
-use std::fs::File;
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{File, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::database::{lock_for_single_opener, new_epoch, open_turso, path_text, sibling_path};
+use crate::database::{
+    lock_for_single_opener, new_epoch, open_turso, path_text, refuse_unfinished_restore,
+    replaced_wal_path, sibling_path,
+};
 use crate::{Database, Error};
 
 impl Database {
@@ -40,29 +43,41 @@ pub async fn backup_closed(source: &Path, destination: &Path) -> Result<(), Erro
     // Opening would create a missing database, and the lock file beside it.
     std::fs::metadata(source).map_err(Error::io(source))?;
     let _opener_lock = lock_for_single_opener(source)?;
+    refuse_unfinished_restore(source)?;
     let closed = open_turso(source).await?;
     copy_into(&closed.connect()?, destination).await
 }
 
 async fn copy_into(connection: &turso::Connection, destination: &Path) -> Result<(), Error> {
     refuse_existing(destination)?;
-    // The copy is written under a private name and linked into place, so a half-written
-    // backup never appears at `destination` and the link, not a check, refuses a file
-    // created there meanwhile.
-    let partial = sibling_path(destination, &format!(".partial-{}", new_epoch()));
-    let quoted_partial = path_text(&partial)?.replace('\'', "''");
-    let written = connection
-        .execute(format!("VACUUM INTO '{quoted_partial}'"), ())
-        .await;
-    let linked = written.map_err(Error::from).and_then(|_| {
-        refuse_unfolded_wal(&partial)?;
-        sync_file(&partial)?;
-        link_new(&partial, destination)
-    });
-    remove_if_present(&partial)?;
-    remove_if_present(&sibling_path(&partial, "-wal"))?;
+    // The copy is written in a directory of its own and linked into place, so a half-written
+    // backup never appears at `destination` and the link, not a check, refuses a file created
+    // there meanwhile. Turso creates the file with the umask's mode and takes no existing one:
+    // the directory keeps others out until the mode is set.
+    let partial_directory = sibling_path(destination, &format!("{PARTIAL_MARK}{}", new_epoch()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&partial_directory)
+        .map_err(Error::io(&partial_directory))?;
+    let linked = write_and_link(connection, &partial_directory.join("copy.db"), destination).await;
+    std::fs::remove_dir_all(&partial_directory).map_err(Error::io(&partial_directory))?;
     linked?;
     sync_file(&parent_directory(destination))
+}
+
+async fn write_and_link(
+    connection: &turso::Connection,
+    partial: &Path,
+    destination: &Path,
+) -> Result<(), Error> {
+    let quoted_partial = path_text(partial)?.replace('\'', "''");
+    connection
+        .execute(format!("VACUUM INTO '{quoted_partial}'"), ())
+        .await?;
+    refuse_unfolded_wal(partial)?;
+    std::fs::set_permissions(partial, Permissions::from_mode(0o600)).map_err(Error::io(partial))?;
+    sync_file(partial)?;
+    link_new(partial, destination)
 }
 
 /// One backup [`Database::backup_into`] took: `state-<seconds>.db` in its directory.
@@ -94,8 +109,9 @@ fn backup_time(name: &str) -> Option<u64> {
     (backup_name(taken_at) == name).then_some(taken_at)
 }
 
-/// Whether `name` is the private copy (or its WAL) of a backup that never got linked into
-/// place: what a crash during [`Database::backup_to`] leaves.
+/// Whether `name` is the private directory of a backup that never got linked into place, what
+/// a crash during [`Database::backup_to`] leaves, or the bare copy (or its WAL) that releases
+/// before #1497 left.
 fn is_partial_backup(name: &str) -> bool {
     name.split_once(PARTIAL_MARK)
         .is_some_and(|(backup, _)| backup_time(backup).is_some())
@@ -144,13 +160,15 @@ pub fn remove_backups_beyond(directory: &Path, keep: usize) -> Result<Vec<Backup
     };
     for entry in entries {
         let entry = entry.map_err(Error::io(directory))?;
-        if entry.file_name().to_str().is_some_and(is_partial_backup)
-            && entry
-                .file_type()
-                .map_err(Error::io(&entry.path()))?
-                .is_file()
-        {
-            remove_if_present(&entry.path())?;
+        if !entry.file_name().to_str().is_some_and(is_partial_backup) {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type().map_err(Error::io(&path))?;
+        if kind.is_dir() {
+            std::fs::remove_dir_all(&path).map_err(Error::io(&path))?;
+        } else if kind.is_file() {
+            remove_if_present(&path)?;
         }
     }
     if !removed.is_empty() {
@@ -175,10 +193,13 @@ pub async fn restore(backup: &Path, target: &Path) -> Result<(), Error> {
     remove_if_present(&sibling_path(&staging, "-wal"))?;
     sync_file(&staging)?;
     // The old WAL must not meet the new file. It moves aside rather than being deleted, so a
-    // crash before the rename leaves its frames on disk; rerunning the restore finishes it.
+    // crash before the rename leaves its frames on disk; until rerunning the restore finishes
+    // it, `refuse_unfinished_restore` keeps the target closed.
     let target_wal = sibling_path(target, "-wal");
-    let replaced_wal = sibling_path(target, "-wal.replaced");
+    let replaced_wal = replaced_wal_path(target);
     rename_if_present(&target_wal, &replaced_wal)?;
+    // On disk before the new file is, or a power cut could pair that with the old WAL.
+    sync_file(&parent_directory(target))?;
     std::fs::rename(&staging, target).map_err(Error::io(target))?;
     sync_file(&parent_directory(target))?;
     remove_if_present(&replaced_wal)
