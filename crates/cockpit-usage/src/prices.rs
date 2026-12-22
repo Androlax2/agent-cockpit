@@ -11,9 +11,13 @@ use cockpit_provider_api::ReplyTokens;
 struct Prices([u64; 5]);
 
 /// The Claude API reference's standard rates, as the legacy cockpit kept them (cached
-/// 2026-10-06). A new model is a new row; a reply of a model without one is archived without
+/// 2026-10-06; the Opus 5.6, Sonnet 5.6 and Fable 5.2 rows read 2026-12-22). A new model is a new row; a reply of a model without one is archived without
 /// a cost, never with a guessed one.
 const CLAUDE_PRICES: &[(&str, Prices)] = &[
+    (
+        "claude-fable-5-2",
+        Prices([8_000, 40_000, 200, 10_000, 16_000]),
+    ),
     (
         "claude-fable-5-1",
         Prices([10_000, 50_000, 250, 12_500, 20_000]),
@@ -29,6 +33,10 @@ const CLAUDE_PRICES: &[(&str, Prices)] = &[
     (
         "claude-mythos-5",
         Prices([10_000, 50_000, 1_000, 12_500, 20_000]),
+    ),
+    (
+        "claude-opus-5-6",
+        Prices([4_000, 20_000, 200, 5_000, 8_000]),
     ),
     (
         "claude-opus-5-5",
@@ -50,6 +58,10 @@ const CLAUDE_PRICES: &[(&str, Prices)] = &[
     (
         "claude-opus-4-5",
         Prices([5_000, 25_000, 500, 6_250, 10_000]),
+    ),
+    (
+        "claude-sonnet-5-6",
+        Prices([2_000, 10_000, 100, 2_500, 4_000]),
     ),
     (
         "claude-sonnet-5-5",
