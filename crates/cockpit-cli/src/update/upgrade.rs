@@ -63,6 +63,10 @@ const ANSWER_VARIABLE: &str = "TORLEK_UPGRADE_WAIT_SECONDS";
 const ANSWER_PAUSE: Duration = Duration::from_secs(1);
 const REPORT_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long the upgrade's unit may take to record that it began.
+const BEGIN_DEADLINE: Duration = Duration::from_secs(10);
+const BEGIN_PAUSE: Duration = Duration::from_millis(50);
+
 pub(crate) fn run(arguments: &[OsString]) -> Result<ExitCode, String> {
     let (is_foreground, version) = match utf8_words(arguments)?[..] {
         [] => (false, None),
@@ -359,7 +363,23 @@ fn print_alpha_warning(installed: &Installed) {
     }
 }
 
-/// Starts the upgrade in a unit of its own and returns.
+/// Whether `torlek upgrade` would start here for the release on offer: `U` in the TUI is
+/// offered on it.
+pub(super) fn can_start(installation: &Installation) -> bool {
+    let is_resolved = matches!(
+        status(installation),
+        Ok(last) if last.as_ref().is_none_or(|last| !progress::is_unresolved(last))
+    );
+    is_resolved
+        && known_offer(installation)
+            .and_then(|offer| plan(&offer.version.to_string()))
+            .and_then(|plan| {
+                refuse_other_directories(&plan, &installed_unit_variables(&plan.unit_text))
+            })
+            .is_ok()
+}
+
+/// Starts the upgrade in a unit of its own and returns once that has recorded its first step.
 fn start(plan: &Plan) -> Result<(), String> {
     // The unit asks both again, with the lock it keeps. Refused here, the owner is told now.
     let lock = progress::lock(&plan.lock)?;
@@ -388,7 +408,14 @@ fn start(plan: &Plan) -> Result<(), String> {
     command
         .args(["--", &program, "--profile", plan.profile.name()])
         .args(["upgrade", "--foreground", &plan.to]);
+    let last_attempt = recorded_attempt(plan)?;
     checked(&mut command)?;
+    wait_for_begin(BEGIN_DEADLINE, BEGIN_PAUSE, || {
+        Ok(recorded_attempt(plan)? != last_attempt)
+    })?;
+    if let Some(problem) = refused_in_its_unit(plan)? {
+        return Err(problem);
+    }
     outln!(
         "upgrading {} to {} as {}: `torlek tui` shows each step, and `{} upgrade` the last one",
         plan.from,
@@ -396,6 +423,39 @@ fn start(plan: &Plan) -> Result<(), String> {
         upgrade_unit(),
         crate::profile::command()
     );
+    Ok(())
+}
+
+fn recorded_attempt(plan: &Plan) -> Result<Option<Value>, String> {
+    let last = progress::read(&plan.progress, &plan.lock)?;
+    Ok(last.map(|last| last["started_at_ms"].clone()))
+}
+
+/// Why the unit refused the upgrade before its first step.
+fn refused_in_its_unit(plan: &Plan) -> Result<Option<String>, String> {
+    let last = progress::read(&plan.progress, &plan.lock)?;
+    Ok(last
+        .filter(|last| last["step"] == Step::Start.name())
+        .and_then(|last| last["problem"].as_str().map(str::to_owned)))
+}
+
+/// `systemd-run` answers once the unit exists, not once the upgrade in it began.
+fn wait_for_begin(
+    deadline: Duration,
+    pause: Duration,
+    mut has_begun: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while !has_begun()? {
+        if started.elapsed() >= deadline {
+            return Err(
+                "the upgrade's unit ended or hangs before its first step, and nothing was \
+                 changed: `journalctl --user -e` says why"
+                    .to_owned(),
+            );
+        }
+        std::thread::sleep(pause);
+    }
     Ok(())
 }
 
@@ -487,6 +547,7 @@ fn record_refusal(installation: &Installation, version: &str, problem: &str) -> 
         .ok()
         .map(|offer| offer.version.to_string());
     Progress {
+        started_at_ms: chrono::Utc::now().timestamp_millis(),
         from: installation.installed.version.to_string(),
         to: version.to_owned(),
         step: Step::Start,
@@ -537,6 +598,7 @@ struct Journal<'plan> {
 impl<'plan> Journal<'plan> {
     fn begin(plan: &'plan Plan) -> Result<Self, String> {
         let progress = Progress {
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
             from: plan.from.clone(),
             to: plan.to.clone(),
             step: Step::Download,

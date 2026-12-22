@@ -149,6 +149,7 @@ fn a_tui_left_open_across_an_install_names_both_and_reopens_on_the_installed_one
 fn an_upgrade_confirmed_in_the_tui_starts_in_its_own_unit_and_is_followed() {
     let mut cockpit = installed(true);
     cockpit.stand_in_upgrade(&json!({
+        "started_at_ms": 1,
         "from": RELEASE, "to": NEWER, "state": "failed", "step": "download",
         "doing": "downloading the release's installer", "problem": "no network",
         "recovery": [],

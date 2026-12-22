@@ -237,9 +237,9 @@ pub(crate) fn notice_if_due() {
 }
 
 /// `torlek update status`: the installed release, the newer one that may be shown, how this
-/// installation is updated when `torlek update` has no commands for it, the last upgrade, and
-/// why any of that could not be read, as one JSON object. `torlek-tui` runs the installed `torlek` for it
-/// (#1497), so a TUI left open across an install reads the new release's answer: add fields,
+/// installation is updated when `torlek update` has no commands for it, whether `torlek
+/// upgrade` can install the newer one here, the last upgrade, and why any of that could not be
+/// read, as one JSON object. `torlek-tui` runs the installed `torlek` for it (#1497), so a TUI left open across an install reads the new release's answer: add fields,
 /// never rename or remove one.
 fn status() -> Value {
     let mut status = json!({
@@ -247,6 +247,7 @@ fn status() -> Value {
         "offer": null,
         "route": null,
         "problem": null,
+        "can_upgrade": false,
         "upgrade": null,
     });
     let installation = match find_installation() {
@@ -283,7 +284,10 @@ fn status() -> Value {
         Err(problem) => status["problem"] = json!(problem),
     }
     match upgrade::status(&installation) {
-        Ok(upgrade) => status["upgrade"] = json!(upgrade),
+        Ok(upgrade) => {
+            status["upgrade"] = json!(upgrade);
+            status["can_upgrade"] = json!(upgrade::can_start(&installation));
+        }
         Err(problem) => status["problem"] = json!(problem),
     }
     status

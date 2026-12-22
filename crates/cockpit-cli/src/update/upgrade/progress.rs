@@ -29,7 +29,7 @@ pub(super) enum Step {
 impl Step {
     /// The step as `upgrade.json` names it: the release that reads the file may be another
     /// than the one that wrote it, so a name is never changed.
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Start => "start",
             Self::Download => "download",
@@ -75,6 +75,8 @@ pub(super) enum Outcome {
 /// One upgrade, as last written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Progress {
+    /// Tells one attempt from the next: a second one may fail exactly as the first did.
+    pub(super) started_at_ms: i64,
     pub(super) from: String,
     pub(super) to: String,
     pub(super) step: Step,
@@ -91,6 +93,7 @@ impl Progress {
             Outcome::Failed { problem, recovery } => ("failed", Some(problem), recovery),
         };
         json!({
+            "started_at_ms": self.started_at_ms,
             "from": self.from,
             "to": self.to,
             "state": state,

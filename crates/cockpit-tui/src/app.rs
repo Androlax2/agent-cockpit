@@ -581,7 +581,7 @@ impl App {
                 self.version_scroll = self.version_scroll.saturating_sub(1);
                 Step::used("versions-scroll")
             }
-            Key::Char('R') if self.versions.is_tui_outdated() => {
+            Key::Char('R') if self.versions.can_reopen() => {
                 self.is_reopen_asked = true;
                 Step::used("tui-reopen")
             }

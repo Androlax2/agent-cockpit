@@ -18,22 +18,25 @@ pub(crate) struct InstalledRelease {
     route: Option<String>,
     /// Why the check or its state could not be read.
     problem: Option<String>,
-    /// Whether this `torlek` has the `upgrade` verb: releases before it answer no such field.
-    has_upgrade_verb: bool,
+    /// Whether its `torlek upgrade` would start here; releases without that verb do not say.
+    can_upgrade: bool,
     upgrade: Option<Upgrade>,
 }
 
 /// The last `torlek upgrade`, while it still concerns this installation.
 #[derive(Debug)]
 struct Upgrade {
+    /// Tells one attempt from the next.
+    started_at_ms: Option<i64>,
     from: String,
     to: String,
     state: UpgradeState,
-    /// The step it is at, or ended at, in words.
+    /// The step it is at, or ended at, by name and in words.
+    step: Option<String>,
     doing: String,
     problem: Option<String>,
-    /// What the owner runs to bring the previous release back; empty when it runs.
-    recovery: Vec<String>,
+    /// Whether the previous release is not back yet, and the owner has commands to run.
+    needs_recovery: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,16 +59,17 @@ impl Upgrade {
             "interrupted" => UpgradeState::Interrupted,
             _ => return None,
         };
-        let recovery = value["recovery"].as_array().into_iter().flatten();
         Some(Upgrade {
+            started_at_ms: value["started_at_ms"].as_i64(),
             from: text_of("from")?,
             to: text_of("to")?,
             state,
+            step: text_of("step"),
             doing: text_of("doing")?,
             problem: text_of("problem"),
-            recovery: recovery
-                .filter_map(|command| command.as_str().map(str::to_owned))
-                .collect(),
+            needs_recovery: value["recovery"]
+                .as_array()
+                .is_some_and(|commands| !commands.is_empty()),
         })
     }
 
@@ -91,11 +95,22 @@ impl Upgrade {
         if matches!(self.state, UpgradeState::Running | UpgradeState::Upgraded) {
             return lines;
         }
-        if self.recovery.is_empty() {
-            lines.push(format!("  {} is still installed and running", self.from));
+        if self.needs_recovery {
+            // Not listed here: a command copied off the screen has the line breaks it was
+            // wrapped with, and `torlek upgrade` also says what each costs.
+            lines.push(format!(
+                "  run `torlek upgrade` in a terminal: it prints the commands that bring {} back",
+                self.from
+            ));
         } else {
-            lines.push(format!("  to bring {} back, run in a terminal:", self.from));
-            lines.extend(self.recovery.iter().map(|command| format!("  {command}")));
+            lines.push(format!("  {} is still installed and running", self.from));
+        }
+        if matches!(self.step.as_deref(), Some("download" | "unpack")) {
+            // This pane has the daemon's environment, not that of the owner's shell.
+            lines.push(format!(
+                "  behind a proxy, run `torlek upgrade {}` in the shell that sets it",
+                self.to
+            ));
         }
         lines
     }
@@ -108,7 +123,7 @@ enum UpgradeStart {
     NotAsked,
     /// `torlek upgrade` was asked for and has not answered.
     Asked,
-    /// It answered; the next status shows the upgrade.
+    /// The upgrade began; a status read since then shows it.
     Started,
     Refused(String),
 }
@@ -145,7 +160,7 @@ impl InstalledRelease {
             offer,
             route: text_of(&answer["route"]),
             problem: text_of(&answer["problem"]),
-            has_upgrade_verb: answer.get("upgrade").is_some(),
+            can_upgrade: answer["can_upgrade"] == true,
             upgrade: Upgrade::from_value(&answer["upgrade"]),
         })
     }
@@ -168,6 +183,8 @@ pub(crate) struct Versions {
     /// `None` while the daemon answers no version request.
     daemon: Option<RunningDaemon>,
     upgrade_start: UpgradeStart,
+    /// The attempt that was the last one when the owner asked for another.
+    attempt_before: Option<i64>,
 }
 
 impl Versions {
@@ -180,19 +197,24 @@ impl Versions {
 
     pub(crate) fn installed_answered(&mut self, answer: Result<String, String>) {
         self.installed = Some(answer.and_then(|text| InstalledRelease::from_json(&text)));
-        let is_answered = match self.upgrade_start {
-            UpgradeStart::NotAsked | UpgradeStart::Asked => false,
-            UpgradeStart::Started => true,
-            // Old news once an upgrade runs after all, or the release is no longer on offer.
-            UpgradeStart::Refused(_) => {
-                self.installed_release()
-                    .is_some_and(|installed| installed.offer.is_none())
-                    || self
-                        .upgrade()
-                        .is_some_and(|upgrade| upgrade.state == UpgradeState::Running)
-            }
+        self.forget_told_start();
+    }
+
+    /// Drops what `U` led to once the status tells more: of an attempt newer than the one known
+    /// then, or of no release on offer. A status read before the upgrade began tells neither.
+    fn forget_told_start(&mut self) {
+        let is_over = matches!(
+            self.upgrade_start,
+            UpgradeStart::Started | UpgradeStart::Refused(_)
+        );
+        let Some(installed) = self.installed_release().filter(|_| is_over) else {
+            return;
         };
-        if is_answered {
+        let is_newer_attempt = installed
+            .upgrade
+            .as_ref()
+            .is_some_and(|upgrade| upgrade.started_at_ms != self.attempt_before);
+        if is_newer_attempt || installed.offer.is_none() {
             self.upgrade_start = UpgradeStart::NotAsked;
         }
     }
@@ -201,17 +223,12 @@ impl Versions {
     /// none is under way.
     pub(crate) fn upgrade_target(&self) -> Option<&str> {
         let installed = self.installed_release()?;
-        // While an upgrade still has recovery commands to run, `torlek upgrade` refuses another.
-        let is_recovered = installed
-            .upgrade
-            .as_ref()
-            .is_none_or(|upgrade| upgrade.recovery.is_empty());
-        let can_start = installed.has_upgrade_verb && installed.route.is_none() && is_recovered;
         let offer = installed.offer.as_ref()?;
-        (can_start && !self.is_upgrading()).then_some(offer.version.as_str())
+        (installed.can_upgrade && !self.is_upgrading()).then_some(offer.version.as_str())
     }
 
     pub(crate) fn upgrade_asked(&mut self) {
+        self.attempt_before = self.upgrade().and_then(|upgrade| upgrade.started_at_ms);
         self.upgrade_start = UpgradeStart::Asked;
     }
 
@@ -220,6 +237,7 @@ impl Versions {
             Ok(()) => UpgradeStart::Started,
             Err(problem) => UpgradeStart::Refused(problem),
         };
+        self.forget_told_start();
     }
 
     fn upgrade(&self) -> Option<&Upgrade> {
@@ -246,7 +264,7 @@ impl Versions {
         }
         let upgrade = self.upgrade()?;
         // The old release runs and the owner put the new one off: nothing is left to say.
-        let is_settled = upgrade.recovery.is_empty()
+        let is_settled = !upgrade.needs_recovery
             && self
                 .installed_release()
                 .is_none_or(|installed| installed.offer.is_none());
@@ -308,11 +326,17 @@ impl Versions {
             .map(|installed| installed.version.as_str())
     }
 
-    /// Whether this TUI runs another release than the installed one, so reopening it helps.
-    pub(crate) fn is_tui_outdated(&self) -> bool {
+    /// Whether this TUI runs another release than the installed one.
+    fn is_tui_outdated(&self) -> bool {
         self.installed_version()
             .zip(self.tui.as_deref())
             .is_some_and(|(installed, tui)| installed != tui)
+    }
+
+    /// Whether `R` reopens the TUI on the installed release. Not during an upgrade: that one
+    /// goes away again if its daemon does not answer.
+    pub(crate) fn can_reopen(&self) -> bool {
+        self.is_tui_outdated() && !self.is_upgrading()
     }
 
     fn is_daemon_outdated(&self) -> bool {
@@ -450,7 +474,7 @@ impl Versions {
             }
         }
         if let Some(installed) = self.installed_version() {
-            if self.is_tui_outdated() {
+            if self.can_reopen() {
                 lines.push(format!("TUI: press R to reopen it on {installed}"));
             }
             // An upgrade restarts it by itself.
