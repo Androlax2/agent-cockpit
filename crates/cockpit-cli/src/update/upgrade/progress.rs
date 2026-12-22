@@ -99,12 +99,25 @@ impl Progress {
     }
 
     pub(super) fn save(&self, path: &Path) -> Result<(), String> {
-        let named = |error: std::io::Error| format!("{}: {error}", path.display());
-        // Renamed into place, so a reader never sees half a file.
-        let partial = path.with_extension("json.new");
-        fs::write(&partial, format!("{:#}\n", self.to_value())).map_err(named)?;
-        fs::rename(&partial, path).map_err(named)
+        save(path, &self.to_value())
     }
+}
+
+/// Written by whoever holds the lock, and renamed into place, so a reader never sees half a
+/// file.
+pub(super) fn save(path: &Path, progress: &Value) -> Result<(), String> {
+    let named = |error: std::io::Error| format!("{}: {error}", path.display());
+    let partial = path.with_extension("json.new");
+    fs::write(&partial, format!("{progress:#}\n")).map_err(named)?;
+    fs::rename(&partial, path).map_err(named)
+}
+
+/// Whether it ended without a release's daemon back in place: `recovery` holds the commands.
+pub(super) fn is_unresolved(progress: &Value) -> bool {
+    progress["state"] != "running"
+        && progress["recovery"]
+            .as_array()
+            .is_some_and(|commands| !commands.is_empty())
 }
 
 /// The last upgrade as `torlek update status` shows it, `None` when there was none. An upgrade

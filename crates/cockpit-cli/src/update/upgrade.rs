@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use cockpit_config::Profile;
 use cockpit_protocol::{Command as Request, Reply, VersionReportView};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::release::{Installed, Offer};
 use super::{Installation, REPOSITORY_URL, find_installation, now, state, unsupported_route};
@@ -35,6 +35,23 @@ const LOCK_FILE: &str = ".upgrade.lock";
 /// In the state directory: the installer while it runs, and the last upgrade's backup.
 const WORK_DIR: &str = "upgrade";
 const BACKUP_PREFIX: &str = "before-";
+
+/// What `curl` and `gh` may need of the owner's shell; the daemon's unit has none of it.
+const DOWNLOAD_VARIABLES: [&str; 13] = [
+    "http_proxy",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_CONFIG_DIR",
+];
 
 /// How long a started daemon may take to answer: it restores its sessions first.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(120);
@@ -65,20 +82,51 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<ExitCode, String> {
 }
 
 /// The last upgrade for `torlek update status`, as untrusted text: the file is one anything of
-/// the owner's can write. Left out once it no longer concerns this installation: a failure
-/// about a release that is neither installed nor on offer.
+/// the owner's can write. A failure is left out once it is about a release that is neither
+/// installed nor on offer, unless the owner still has commands to run.
 pub(super) fn status(installation: &Installation) -> Result<Option<Value>, String> {
-    let read = progress::read(&progress_path(installation)?, &lock_path(installation))?;
+    let Some(mut last) = progress::read(&progress_path(installation)?, &lock_path(installation))?
+    else {
+        return Ok(None);
+    };
+    if progress::is_unresolved(&last) {
+        settle(installation, &mut last)?;
+    }
     // An unreadable `update.json` is reported by whoever asks for the offer.
     let offer = known_offer(installation).ok();
-    Ok(read.map(cleaned).filter(|progress| {
-        let target = progress["to"].as_str().unwrap_or_default();
-        progress["state"] == "running"
-            || target == installation.installed.version.to_string()
-            || offer
-                .as_ref()
-                .is_some_and(|offer| target == offer.version.to_string())
-    }))
+    let target = last["to"].as_str().unwrap_or_default();
+    let is_current = last["state"] == "running"
+        || progress::is_unresolved(&last)
+        || target == installation.installed.version.to_string()
+        || offer.is_some_and(|offer| target == offer.version.to_string());
+    Ok(is_current.then(|| cleaned(last)))
+}
+
+/// Records that a broken upgrade needs its recovery commands no more, once a sound daemon of
+/// the installed release answers: the owner ran them, or the new daemon came up after all. Run
+/// later, the database restore among them would drop everything done since.
+fn settle(installation: &Installation, last: &mut Value) -> Result<(), String> {
+    let installed = installation.installed.version.to_string();
+    let socket = daemon_socket()?;
+    let is_sound = matches!(
+        crate::agent::exchange_within(&socket, Request::VersionReport, REPORT_DEADLINE),
+        Ok(Reply::VersionReport { report })
+            if report.release == installed && crate::version::is_schema_compatible(&report)
+    );
+    if !is_sound {
+        return Ok(());
+    }
+    // Held by an upgrade that has just begun, which owns the file now.
+    let Ok(_lock) = progress::lock(&lock_path(installation)) else {
+        return Ok(());
+    };
+    last["recovery"] = json!([]);
+    last["state"] = json!(if last["to"] == installed {
+        "upgraded"
+    } else {
+        "failed"
+    });
+    progress::save(&progress_path(installation)?, last)
 }
 
 fn cleaned(value: Value) -> Value {
@@ -254,7 +302,10 @@ fn print_recovery(last: &Value) {
         .filter_map(Value::as_str)
         .collect();
     if !commands.is_empty() {
-        outln!("  to bring the previous release back, run:");
+        outln!(
+            "  to bring the previous release back, run these; a `restore` among them drops what \
+             changed since the upgrade:"
+        );
     }
     for command in commands {
         outln!("    {command}");
@@ -274,6 +325,7 @@ fn start(plan: &Plan) -> Result<(), String> {
     if progress::is_locked(&plan.lock)? {
         return Err(progress::ALREADY_RUNNING.to_owned());
     }
+    refuse_unresolved_upgrade()?;
     // `daemon install` writes its own environment into the unit. The daemon keeps the one it
     // has: this command may run in another shell, or in the TUI's pane.
     let variables = installed_unit_variables(&plan.unit_text);
@@ -288,6 +340,12 @@ fn start(plan: &Plan) -> Result<(), String> {
     for (name, value) in variables {
         command.arg(format!("--setenv={name}={value}"));
     }
+    // By name: a proxy's password or a token must not show in the process list.
+    for name in DOWNLOAD_VARIABLES {
+        if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
+            command.arg(format!("--setenv={name}"));
+        }
+    }
     command
         .args(["--", &program, "--profile", plan.profile.name()])
         .args(["upgrade", "--foreground", &plan.to]);
@@ -299,6 +357,18 @@ fn start(plan: &Plan) -> Result<(), String> {
         crate::profile::command()
     );
     Ok(())
+}
+
+/// A new attempt would replace the commands that bring the daemon back with its own outcome.
+fn refuse_unresolved_upgrade() -> Result<(), String> {
+    match status(&installation()?)? {
+        Some(last) if progress::is_unresolved(&last) => Err(format!(
+            "the last upgrade left Torlek without its daemon: `{} upgrade` shows the commands \
+             that bring it back; run them first",
+            crate::profile::command()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The daemon's configuration and state must be the ones this command resolves: the backup, the
@@ -413,7 +483,10 @@ impl<'plan> Journal<'plan> {
 
     fn fail(&mut self, problem: String, recovery: Vec<String>) -> Result<(), String> {
         let state = if recovery.is_empty() {
-            format!("{} is still installed and running", self.plan.from)
+            format!(
+                "{} stays installed, its daemon and database as they were",
+                self.plan.from
+            )
         } else {
             format!(
                 "to bring {} back, run:\n  {}",
@@ -660,10 +733,14 @@ enum Asked {
     GaveUp,
 }
 
+fn daemon_socket() -> Result<PathBuf, String> {
+    crate::agent::locate_socket_dir()
+        .map(|directory| directory.join(cockpit_config::DAEMON_SOCKET))
+        .map_err(|error| error.to_string())
+}
+
 fn wait_for_daemon(plan: &Plan, release: &str) -> Result<(), String> {
-    let socket = crate::agent::locate_socket_dir()
-        .map_err(|error| error.to_string())?
-        .join(cockpit_config::DAEMON_SOCKET);
+    let socket = daemon_socket()?;
     wait_for_release(
         release,
         ANSWER_DEADLINE,
@@ -719,8 +796,12 @@ fn wait_for_release(
     }
 }
 
-/// Keeps this upgrade's backup and removes earlier ones, once a daemon answers.
+/// Keeps this upgrade's backup and removes earlier ones and what an interrupted backup left,
+/// once a daemon answers. An upgrade that never got to its backup keeps the earlier one.
 fn forget_older_backups(plan: &Plan) {
+    if !plan.backup.exists() {
+        return;
+    }
     let entries = match fs::read_dir(&plan.work_dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -729,14 +810,20 @@ fn forget_older_backups(plan: &Plan) {
         }
     };
     for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
-        let is_backup = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with(BACKUP_PREFIX) && name.ends_with(".db"));
-        if is_backup
-            && path != plan.backup
-            && let Err(error) = fs::remove_file(&path)
-        {
+        let is_older_backup = path != plan.backup
+            && path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with(BACKUP_PREFIX));
+        if !is_older_backup {
+            continue;
+        }
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
             eprintln!("torlek upgrade: {}: {error}", path.display());
         }
     }

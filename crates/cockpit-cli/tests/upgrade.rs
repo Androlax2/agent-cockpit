@@ -116,7 +116,10 @@ impl Home {
                 "echo \"$*\" >>'{home}/units'\n\
                  set -- \"$@\" --end\n\
                  while [ \"$1\" != -- ]; do\n\
-                 case $1 in --setenv=*) set -- \"$@\" \"${{1#--setenv=}}\" ;; esac\n\
+                 case $1 in\n\
+                 --setenv=*=*) set -- \"$@\" \"${{1#--setenv=}}\" ;;\n\
+                 --setenv=*) set -- \"$@\" \"${{1#--setenv=}}=$(printenv \"${{1#--setenv=}}\")\" ;;\n\
+                 esac\n\
                  shift\n\
                  done\n\
                  shift\n\
@@ -252,6 +255,19 @@ impl Home {
         let text = fs::read_to_string(self.path("state/torlek-dev/upgrade.json"))
             .unwrap_or_else(|error| panic!("{error}: {}", self.text("unit.log")));
         serde_json::from_str(&text).unwrap()
+    }
+
+    /// The `upgrade.json` of an upgrade to `version` whose process died at `stop`.
+    fn leave_cut_short(&self, version: &str, recovery: &Value) {
+        fs::write(
+            self.path("state/torlek-dev/upgrade.json"),
+            json!({
+                "from": OLD, "to": version, "state": "running", "step": "stop",
+                "doing": "stopping the daemon", "problem": null, "recovery": recovery,
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
 
     fn text(&self, below: &str) -> String {
@@ -644,15 +660,8 @@ fn the_tui_reads_the_last_upgrade_from_update_status() {
 fn an_upgrade_that_died_is_interrupted_and_one_that_holds_the_lock_runs() {
     let home = Home::new();
     let recovery = json!(["systemctl --user stop torlek-dev.service"]);
-    fs::write(
-        home.path("state/torlek-dev/upgrade.json"),
-        json!({
-            "from": OLD, "to": NEW, "state": "running", "step": "stop",
-            "doing": "stopping the daemon", "problem": null, "recovery": recovery,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    home.leave_cut_short(NEW, &recovery);
+    fs::write(home.path("running"), "").unwrap();
 
     let died = status(&home)["upgrade"].clone();
     assert_eq!(died["state"], "interrupted");
@@ -680,4 +689,105 @@ fn update_names_the_upgrade_command_beside_the_commands_by_hand() {
         "{printed}"
     );
     assert!(printed.contains("sha256sum --check"), "{printed}");
+}
+
+#[test]
+fn an_upgrade_cut_short_is_settled_for_good_once_the_installed_daemon_answers() {
+    let home = Home::new();
+    home.leave_cut_short(NEW, &json!(["a restore that would drop newer work"]));
+
+    let settled = status(&home)["upgrade"].clone();
+    assert_eq!(settled["state"], "failed", "{settled}");
+    assert_eq!(settled["recovery"], json!([]), "{settled}");
+
+    fs::write(home.path("running"), "").unwrap();
+    assert_eq!(status(&home)["upgrade"]["recovery"], json!([]));
+}
+
+#[test]
+fn an_unresolved_upgrade_is_shown_whatever_is_on_offer_and_blocks_another() {
+    let home = Home::new();
+    let recovery = json!(["systemctl --user stop torlek-dev.service"]);
+    home.leave_cut_short("0.1.0-alpha.2", &recovery);
+    fs::write(home.path("running"), "").unwrap();
+
+    assert_eq!(status(&home)["upgrade"]["recovery"], recovery);
+    let refused = home.torlek(&["upgrade", NEW]);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("run them first"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(home.text("units"), "");
+    assert_eq!(status(&home)["upgrade"]["recovery"], recovery);
+}
+
+#[test]
+fn an_upgrade_that_cannot_back_up_keeps_the_earlier_backup() {
+    let home = Home::new();
+    fs::create_dir_all(home.path("state/torlek-dev/upgrade")).unwrap();
+    fs::write(
+        home.path("state/torlek-dev/upgrade/before-earlier.db"),
+        "earlier",
+    )
+    .unwrap();
+    let daemon = home.bundle(OLD).join("bin/torlek-daemon");
+    home.script(&daemon, "echo 'no space left on device' >&2; exit 1");
+
+    let progress = home.upgrade();
+
+    assert_eq!(progress["step"], "back-up", "{progress}");
+    assert_eq!(progress["recovery"], json!([]), "{progress}");
+    home.assert_old_release_runs();
+    assert_eq!(home.backups(), ["before-earlier.db"]);
+}
+
+#[test]
+fn an_upgrade_removes_earlier_backups_and_what_an_interrupted_one_left() {
+    let home = Home::new();
+    let partial = home.path("state/torlek-dev/upgrade/before-earlier.db.partial-1");
+    fs::create_dir_all(&partial).unwrap();
+    fs::write(partial.join("copy.db"), "half").unwrap();
+    fs::write(
+        home.path("state/torlek-dev/upgrade/before-earlier.db"),
+        "earlier",
+    )
+    .unwrap();
+
+    home.upgrade();
+
+    let backups = home.backups();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(
+        backups[0].starts_with(&format!("before-{NEW}-")),
+        "{backups:?}"
+    );
+}
+
+#[test]
+fn the_downloads_get_the_owners_proxy_without_showing_it_in_the_process_list() {
+    let home = Home::new();
+    let proxy = "http://user:secret@proxy.example:3128";
+    let curl = fs::read_to_string(home.path("stand-ins/curl")).unwrap();
+    let logged = format!(
+        "echo \"$HTTPS_PROXY\" >>'{}'",
+        home.path("proxies").display()
+    );
+    home.stand_in("curl", &format!("{logged}\n{curl}"));
+
+    let started = home
+        .command(&["upgrade", NEW])
+        .env("HTTPS_PROXY", proxy)
+        .output()
+        .unwrap();
+
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert_eq!(home.text("proxies").lines().next(), Some(proxy));
+    assert!(
+        !home.text("units").contains("secret"),
+        "{}",
+        home.text("units")
+    );
 }
