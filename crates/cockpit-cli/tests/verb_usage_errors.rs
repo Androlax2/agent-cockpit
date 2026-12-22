@@ -39,6 +39,7 @@ const MISTAKES: &[(&[&str], &str)] = &[
     (&["notify", "--bogus"], "notify"),
     (&["notify", "away", "maybe"], "notify"),
     (&["update", "bogus"], "update"),
+    (&["upgrade", "--bogus"], "upgrade"),
     (&["version", "--bogus"], "version"),
     (&["daemon", "install", "--bogus"], "daemon"),
     (&["todo", "add"], "todo"),
