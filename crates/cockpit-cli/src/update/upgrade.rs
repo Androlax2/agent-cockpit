@@ -413,7 +413,7 @@ fn start(plan: &Plan) -> Result<(), String> {
         .args(["upgrade", "--foreground", &plan.to]);
     let last_attempt = recorded_attempt(plan)?;
     checked(&mut command)?;
-    wait_for_begin(BEGIN_DEADLINE, BEGIN_PAUSE, || {
+    wait_for_begin(&upgrade_unit(), BEGIN_DEADLINE, BEGIN_PAUSE, || {
         Ok(recorded_attempt(plan)? != last_attempt)
     })?;
     if let Some(problem) = refused_in_its_unit(plan)? {
@@ -434,16 +434,21 @@ fn recorded_attempt(plan: &Plan) -> Result<Option<Value>, String> {
     Ok(last.map(|last| last["started_at_ms"].clone()))
 }
 
-/// Why the unit refused the upgrade before its first step.
+/// Why the unit refused the upgrade before its first step, as untrusted text like [`status`].
 fn refused_in_its_unit(plan: &Plan) -> Result<Option<String>, String> {
     let last = progress::read(&plan.progress, &plan.lock)?;
     Ok(last
         .filter(|last| last["step"] == Step::Start.name())
-        .and_then(|last| last["problem"].as_str().map(str::to_owned)))
+        .and_then(|last| {
+            last["problem"]
+                .as_str()
+                .map(super::release::printable_excerpt)
+        }))
 }
 
 /// `systemd-run` answers once the unit exists, not once the upgrade in it began.
 fn wait_for_begin(
+    unit: &str,
     deadline: Duration,
     pause: Duration,
     mut has_begun: impl FnMut() -> Result<bool, String>,
@@ -451,11 +456,12 @@ fn wait_for_begin(
     let started = Instant::now();
     while !has_begun()? {
         if started.elapsed() >= deadline {
-            return Err(
-                "the upgrade's unit ended or hangs before its first step, and nothing was \
-                 changed: `journalctl --user -e` says why"
-                    .to_owned(),
-            );
+            return Err(format!(
+                "{unit} recorded no first step within {} seconds: `journalctl --user -u {unit}` \
+                 says why; if it still runs, {}",
+                deadline.as_secs(),
+                progress::how_to_end(unit)
+            ));
         }
         std::thread::sleep(pause);
     }

@@ -716,15 +716,17 @@ fn the_tui_is_not_reopened_on_a_release_whose_upgrade_still_runs() {
 
 #[test]
 fn a_failed_download_points_to_the_shell_that_knows_the_proxy() {
-    let mut app = app(OLD, OLD, OLD);
-    let mut failed = upgrade("failed", "downloading the release's installer");
-    failed["step"] = "download".into();
-    app.installed_answered(Ok(status_upgrading(failed)));
+    for step in ["download", "check", "unpack"] {
+        let mut app = app(OLD, OLD, OLD);
+        let mut failed = upgrade("failed", "using the network");
+        failed["step"] = step.into();
+        app.installed_answered(Ok(status_upgrading(failed)));
 
-    let details = open_details(&mut app);
+        let details = open_details(&mut app);
 
-    assert!(
-        details.contains(&format!("behind a proxy, run `torlek upgrade {NEW}`")),
-        "{details}"
-    );
+        assert!(
+            details.contains(&format!("behind a proxy, run `torlek upgrade {NEW}`")),
+            "{step}: {details}"
+        );
+    }
 }

@@ -231,7 +231,8 @@ pub(super) fn lock(path: &Path) -> Result<File, String> {
             Err(TryLockError::Error(error)) => return Err(named(error)),
         }
     }
-    let unit = fs::read_to_string(path).unwrap_or_default();
+    let unit =
+        crate::update::release::printable_excerpt(&fs::read_to_string(path).unwrap_or_default());
     Err(match unit.trim() {
         "" => "an upgrade is already running".to_owned(),
         unit => format!(

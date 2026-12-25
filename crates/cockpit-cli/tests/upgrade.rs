@@ -970,6 +970,7 @@ fn a_refusal_replaces_the_record_of_an_upgrade_ended_before_the_stop() {
 #[test]
 fn an_upgrade_its_unit_refuses_is_not_said_to_be_under_way() {
     let home = Home::new();
+    home.leave_cut_short(NEW, &json!([]));
     let run_unit = fs::read_to_string(home.path("stand-ins/systemd-run")).unwrap();
     let state = home.path("state/torlek-dev/update.json");
     home.stand_in(
@@ -989,6 +990,43 @@ fn an_upgrade_its_unit_refuses_is_not_said_to_be_under_way() {
         stderr(&refused)
     );
     home.assert_old_release_runs();
+}
+
+/// Anything of the owner's can write both files, and the owner's terminal obeys escapes.
+#[test]
+fn what_an_upgrade_reads_back_from_its_files_is_printed_without_escapes() {
+    let home = Home::new();
+    let hostile = "refused \u{1b}]0;title\u{7}\u{1b}[2J\u{202e}desrever";
+    let record = home.path("hostile.json");
+    fs::write(
+        &record,
+        json!({
+            "started_at_ms": 1, "from": OLD, "to": NEW, "state": "failed", "step": "start",
+            "doing": "starting", "problem": hostile, "recovery": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    home.stand_in(
+        "systemd-run",
+        &format!(
+            "cp '{}' '{}'",
+            record.display(),
+            home.path("state/torlek-dev/upgrade.json").display()
+        ),
+    );
+
+    let from_record = stderr(&home.torlek(&["upgrade", NEW]));
+    let _lock = home.hold_the_lock_as(hostile);
+    let from_lock = stderr(&home.torlek(&["upgrade", NEW]));
+
+    for printed in [from_record, from_lock] {
+        assert!(printed.contains("desrever"), "{printed:?}");
+        assert!(
+            !printed.contains(['\u{1b}', '\u{7}', '\u{202e}']),
+            "{printed:?}"
+        );
+    }
 }
 
 #[test]

@@ -104,16 +104,20 @@ fn a_path_in_a_recovery_command_is_one_shell_word() {
 
 #[test]
 fn a_unit_that_never_records_a_step_is_reported_with_where_to_look() {
-    let problem = wait_for_begin(Duration::ZERO, Duration::ZERO, || Ok(false)).unwrap_err();
+    let unit = "upgrade-torlek.service";
 
-    assert!(problem.contains("journalctl --user"), "{problem}");
+    let problem = wait_for_begin(unit, Duration::ZERO, Duration::ZERO, || Ok(false)).unwrap_err();
+
+    for command in ["journalctl --user -u", "systemctl --user stop"] {
+        assert!(problem.contains(&format!("{command} {unit}")), "{problem}");
+    }
 }
 
 #[test]
 fn a_unit_that_is_slow_to_begin_is_waited_for() {
     let mut answers = [false, false, true].into_iter();
 
-    let begun = wait_for_begin(Duration::from_secs(60), Duration::ZERO, || {
+    let begun = wait_for_begin("unit", Duration::from_secs(60), Duration::ZERO, || {
         Ok(answers.next().expect("asked no more than the script"))
     });
 

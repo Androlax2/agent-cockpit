@@ -105,7 +105,7 @@ impl Upgrade {
         } else {
             lines.push(format!("  {} is still installed and running", self.from));
         }
-        if matches!(self.step.as_deref(), Some("download" | "unpack")) {
+        if matches!(self.step.as_deref(), Some("download" | "check" | "unpack")) {
             // This pane has the daemon's environment, not that of the owner's shell.
             lines.push(format!(
                 "  behind a proxy, run `torlek upgrade {}` in the shell that sets it",
