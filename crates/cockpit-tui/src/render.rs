@@ -80,6 +80,8 @@ Elsewhere
   V                  versions: installed, running TUI and daemon, sessions on an
                      older bundle and a newer release's notes; j / k scroll, and
                      R reopens a TUI older than the installed release
+  U                  upgrade to the newer release (confirm with y): V shows each
+                     step, and the old release comes back if it fails
   L                  log of what the TUI did
   ?                  this help;  Esc closes it
   Copy from the session in the viewer with its copy mode: the prefix twice,
@@ -104,8 +106,11 @@ pub(crate) fn version_rows(app: &App, width: usize) -> Vec<String> {
 /// The version details' rows inside their view's borders.
 pub(crate) fn version_details(app: &App, width: usize) -> Vec<String> {
     let width = width.saturating_sub(2);
-    app.versions
-        .details()
+    let lines = match &app.upgrade_confirm {
+        Some(release) => app.versions.upgrade_question(release),
+        None => app.versions.details(),
+    };
+    lines
         .iter()
         .flat_map(|line| wrapped(line, width, "  "))
         .collect()

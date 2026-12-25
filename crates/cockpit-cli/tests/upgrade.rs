@@ -528,18 +528,20 @@ fn a_new_daemon_that_runs_without_answering_is_rolled_back_at_the_deadline() {
 fn a_wait_that_is_not_a_number_of_seconds_starts_no_upgrade() {
     let home = Home::new();
 
-    let refused = home
-        .command(&["upgrade", NEW])
-        .env("TORLEK_UPGRADE_WAIT_SECONDS", "2m")
-        .output()
-        .unwrap();
+    for wait in ["2m", "0", ""] {
+        let refused = home
+            .command(&["upgrade", NEW])
+            .env("TORLEK_UPGRADE_WAIT_SECONDS", wait)
+            .output()
+            .unwrap();
 
-    assert!(!refused.status.success());
-    assert!(
-        stderr(&refused).contains("TORLEK_UPGRADE_WAIT_SECONDS"),
-        "{}",
-        stderr(&refused)
-    );
+        assert!(!refused.status.success(), "{wait:?}");
+        assert!(
+            stderr(&refused).contains("TORLEK_UPGRADE_WAIT_SECONDS"),
+            "{wait:?}: {}",
+            stderr(&refused)
+        );
+    }
     assert_eq!(home.text("units"), "");
 }
 
@@ -948,4 +950,95 @@ fn the_downloads_get_the_owners_proxy_without_showing_it_in_the_process_list() {
         "{}",
         home.text("units")
     );
+}
+
+/// `systemctl --user stop` on the upgrade's unit while it downloads leaves such a record.
+#[test]
+fn a_refusal_replaces_the_record_of_an_upgrade_ended_before_the_stop() {
+    let home = Home::new();
+    home.leave_cut_short(NEW, &json!([]));
+
+    let refused = home.torlek(&["upgrade", "--foreground", "0.1.0-alpha.2"]);
+
+    assert!(!refused.status.success());
+    let shown = status(&home)["upgrade"].clone();
+    assert_eq!(shown["state"], "failed", "{shown}");
+    assert_eq!(shown["step"], "start", "{shown}");
+    assert_eq!(shown["to"], "0.1.0-alpha.2", "{shown}");
+}
+
+#[test]
+fn an_upgrade_its_unit_refuses_is_not_said_to_be_under_way() {
+    let home = Home::new();
+    home.leave_cut_short(NEW, &json!([]));
+    let run_unit = fs::read_to_string(home.path("stand-ins/systemd-run")).unwrap();
+    let state = home.path("state/torlek-dev/update.json");
+    home.stand_in(
+        "systemd-run",
+        &format!(
+            "sed -i 's/{NEW}/0.1.0-alpha.5/' '{}'\n{run_unit}",
+            state.display()
+        ),
+    );
+
+    let refused = home.torlek(&["upgrade", NEW]);
+
+    assert!(!refused.status.success(), "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("on offer, which is 0.1.0-alpha.5"),
+        "{}",
+        stderr(&refused)
+    );
+    home.assert_old_release_runs();
+}
+
+/// Anything of the owner's can write both files, and the owner's terminal obeys escapes.
+#[test]
+fn what_an_upgrade_reads_back_from_its_files_is_printed_without_escapes() {
+    let home = Home::new();
+    let hostile = "refused \u{1b}]0;title\u{7}\u{1b}[2J\u{202e}desrever";
+    let record = home.path("hostile.json");
+    fs::write(
+        &record,
+        json!({
+            "started_at_ms": 1, "from": OLD, "to": NEW, "state": "failed", "step": "start",
+            "doing": "starting", "problem": hostile, "recovery": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    home.stand_in(
+        "systemd-run",
+        &format!(
+            "cp '{}' '{}'",
+            record.display(),
+            home.path("state/torlek-dev/upgrade.json").display()
+        ),
+    );
+
+    let from_record = stderr(&home.torlek(&["upgrade", NEW]));
+    let _lock = home.hold_the_lock_as(hostile);
+    let from_lock = stderr(&home.torlek(&["upgrade", NEW]));
+
+    for printed in [from_record, from_lock] {
+        assert!(printed.contains("desrever"), "{printed:?}");
+        assert!(
+            !printed.contains(['\u{1b}', '\u{7}', '\u{202e}']),
+            "{printed:?}"
+        );
+    }
+}
+
+#[test]
+fn update_status_says_an_upgrade_can_start_only_where_it_would() {
+    let home = Home::new();
+    assert_eq!(status(&home)["can_upgrade"], true);
+
+    fs::write(home.path("running"), "").unwrap();
+    home.leave_cut_short(NEW, &json!(["systemctl --user stop torlek-dev.service"]));
+    assert_eq!(status(&home)["can_upgrade"], false, "unresolved");
+
+    fs::remove_file(home.path("state/torlek-dev/upgrade.json")).unwrap();
+    fs::remove_file(home.path(".config/systemd/user").join(UNIT)).unwrap();
+    assert_eq!(status(&home)["can_upgrade"], false, "no daemon service");
 }

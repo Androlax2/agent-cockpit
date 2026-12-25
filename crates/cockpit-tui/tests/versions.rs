@@ -420,3 +420,313 @@ fn the_daemon_is_named_beside_an_unknown_installed_release_when_it_differs() {
         footer(&app)
     );
 }
+
+/// What `torlek update status` prints with `NEW` on offer over `OLD` and `upgrade` as the last
+/// one.
+fn status_upgrading(upgrade: serde_json::Value) -> String {
+    let mut answer: serde_json::Value =
+        serde_json::from_str(&status_offering(OLD, NEW, "notes")).unwrap();
+    answer["can_upgrade"] = upgrade["recovery"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+        .into();
+    answer["upgrade"] = upgrade;
+    answer.to_string()
+}
+
+fn upgrade(state: &str, doing: &str) -> serde_json::Value {
+    serde_json::json!({
+        "started_at_ms": 2,
+        "from": OLD, "to": NEW, "state": state, "step": "s", "doing": doing,
+        "problem": null, "recovery": [],
+    })
+}
+
+/// `NEW` is on offer and the installed `torlek` has the `upgrade` verb.
+fn upgradable() -> App {
+    let mut app = app(OLD, OLD, OLD);
+    app.installed_answered(Ok(status_upgrading(serde_json::Value::Null)));
+    app
+}
+
+#[test]
+fn the_marker_starts_an_upgrade_once_the_owner_confirms_what_it_does() {
+    let mut app = upgradable();
+    assert!(footer(&app).contains("U upgrade"), "{}", footer(&app));
+
+    press(&mut app, &[Key::Char('U')], Instant::now());
+
+    let question = text(&app);
+    assert!(
+        question.contains(&format!("Upgrade Torlek {OLD} to {NEW}?")),
+        "{question}"
+    );
+    assert!(question.contains("restarts the daemon"), "{question}");
+    assert!(
+        question.contains("Running sessions continue on their old bundle"),
+        "{question}"
+    );
+    assert_eq!(app.take_upgrade(), None, "not before the answer");
+    press(&mut app, &[Key::Char('y')], Instant::now());
+    assert_eq!(app.take_upgrade().as_deref(), Some(NEW));
+    assert_eq!(app.take_upgrade(), None, "asked once");
+    assert!(
+        footer(&app).contains("starting the upgrade"),
+        "{}",
+        footer(&app)
+    );
+}
+
+#[test]
+fn any_other_key_than_y_starts_no_upgrade() {
+    for key in [Key::Esc, Key::Enter, Key::Char('U'), Key::Char('n')] {
+        let mut app = upgradable();
+
+        press(&mut app, &[Key::Char('U'), key], Instant::now());
+
+        assert_eq!(app.take_upgrade(), None, "{key:?}");
+        assert!(!text(&app).contains("y to confirm"), "{key:?}");
+    }
+}
+
+#[test]
+fn the_release_confirmed_is_the_one_named_even_when_a_newer_one_appears() {
+    let mut app = upgradable();
+    press(&mut app, &[Key::Char('U')], Instant::now());
+
+    let mut newer: serde_json::Value =
+        serde_json::from_str(&status_offering(OLD, "0.1.0-alpha.11", "")).unwrap();
+    newer["can_upgrade"] = true.into();
+    app.installed_answered(Ok(newer.to_string()));
+    press(&mut app, &[Key::Char('y')], Instant::now());
+
+    assert_eq!(app.take_upgrade().as_deref(), Some(NEW));
+}
+
+#[test]
+fn no_upgrade_is_offered_where_torlek_cannot_do_it() {
+    let refused_here = {
+        let mut answer: serde_json::Value =
+            serde_json::from_str(&status_upgrading(serde_json::Value::Null)).unwrap();
+        answer["can_upgrade"] = false.into();
+        answer.to_string()
+    };
+    let without_the_verb = status_offering(OLD, NEW, "notes");
+    let without_an_offer = {
+        let mut answer: serde_json::Value = serde_json::from_str(&status(OLD)).unwrap();
+        answer["can_upgrade"] = true.into();
+        answer.to_string()
+    };
+    let under_way = status_upgrading(upgrade("running", "stopping the daemon"));
+    for answer in [refused_here, without_the_verb, without_an_offer, under_way] {
+        let mut app = app(OLD, OLD, OLD);
+        app.installed_answered(Ok(answer.clone()));
+
+        press(&mut app, &[Key::Char('U'), Key::Char('y')], Instant::now());
+
+        assert!(!footer(&app).contains("U upgrade"), "{answer}");
+        assert_eq!(app.take_upgrade(), None, "{answer}");
+    }
+}
+
+#[test]
+fn an_upgrade_that_did_not_start_says_why() {
+    let mut app = upgradable();
+    press(&mut app, &[Key::Char('U'), Key::Char('y')], Instant::now());
+
+    app.upgrade_started(Err("no daemon service is installed".to_owned()));
+    app.installed_answered(Ok(status_upgrading(serde_json::Value::Null)));
+
+    assert!(
+        footer(&app).contains("the upgrade did not start"),
+        "{}",
+        footer(&app)
+    );
+    assert!(
+        text(&app).contains("no daemon service is installed"),
+        "{}",
+        text(&app)
+    );
+}
+
+#[test]
+fn a_running_upgrade_shows_its_step_while_the_daemon_is_away() {
+    let mut app = upgradable();
+    press(&mut app, &[Key::Char('U'), Key::Char('y')], Instant::now());
+    app.upgrade_started(Ok(()));
+
+    app.answer(
+        &Command::VersionReport,
+        Err("cannot connect".to_owned()),
+        Instant::now(),
+    );
+    app.installed_answered(Ok(status_upgrading(upgrade(
+        "running",
+        "backing up the state database",
+    ))));
+
+    assert_eq!(
+        footer(&app),
+        format!("upgrading to {NEW}: backing up the state database · V details")
+    );
+    assert!(
+        text(&app).contains(&format!(
+            "Upgrading {OLD} to {NEW}: backing up the state database"
+        )),
+        "{}",
+        text(&app)
+    );
+}
+
+#[test]
+fn a_finished_upgrade_offers_to_reopen_the_tui() {
+    let mut app = app(OLD, OLD, OLD);
+    let mut answer: serde_json::Value = serde_json::from_str(&status(NEW)).unwrap();
+    answer["upgrade"] = upgrade("upgraded", "waiting for the new daemon to answer");
+    app.installed_answered(Ok(answer.to_string()));
+    daemon_reports(&mut app, NEW, Vec::new());
+
+    let details = open_details(&mut app);
+
+    assert!(
+        details.contains(&format!("Upgraded {OLD} to {NEW}")),
+        "{details}"
+    );
+    assert!(details.contains("press R to reopen"), "{details}");
+    press(&mut app, &[Key::Char('R')], Instant::now());
+    assert!(app.take_reopen());
+}
+
+#[test]
+fn a_failed_upgrade_names_the_step_and_that_the_old_release_runs() {
+    let mut app = app(OLD, OLD, OLD);
+    let mut failed = upgrade("failed", "waiting for the new daemon to answer");
+    failed["problem"] = "the daemon does not stay up".into();
+    app.installed_answered(Ok(status_upgrading(failed)));
+
+    assert!(
+        footer(&app).contains(&format!("the upgrade to {NEW} failed")),
+        "{}",
+        footer(&app)
+    );
+    let details = open_details(&mut app);
+    for said in [
+        format!("The upgrade to {NEW} failed while waiting for the new daemon to answer"),
+        "the daemon does not stay up".to_owned(),
+        format!("{OLD} is still installed and running"),
+        "press U to upgrade".to_owned(),
+    ] {
+        assert!(details.contains(&said), "{said}: {details}");
+    }
+}
+
+#[test]
+fn an_upgrade_cut_short_names_the_command_that_recovers() {
+    let mut app = app(OLD, OLD, OLD);
+    let mut cut_short = upgrade("interrupted", "installing the new daemon");
+    cut_short["recovery"] = serde_json::json!(["systemctl --user stop torlek.service"]);
+    app.installed_answered(Ok(status_upgrading(cut_short)));
+
+    assert!(footer(&app).contains("was cut short"), "{}", footer(&app));
+    let details = open_details(&mut app);
+    assert!(
+        details.contains(&format!(
+            "run `torlek upgrade` in a terminal: it prints the commands that bring {OLD} back"
+        )),
+        "{details}"
+    );
+    assert!(!details.contains("still installed"), "{details}");
+    press(&mut app, &[Key::Char('U'), Key::Char('y')], Instant::now());
+    assert_eq!(app.take_upgrade(), None, "not before they are run");
+}
+
+#[test]
+fn a_failed_upgrade_to_a_release_put_off_leaves_the_row() {
+    let mut app = app(OLD, OLD, OLD);
+    let mut answer: serde_json::Value = serde_json::from_str(&status(OLD)).unwrap();
+    answer["upgrade"] = upgrade("failed", "downloading the release's installer");
+    app.installed_answered(Ok(answer.to_string()));
+
+    assert_eq!(footer(&app), format!("torlek {OLD}"));
+}
+
+#[test]
+fn a_refused_start_is_forgotten_once_an_upgrade_runs_or_the_release_is_put_off() {
+    let under_way = status_upgrading(upgrade("running", "stopping the daemon"));
+    for later_answer in [under_way, status(OLD)] {
+        let mut app = upgradable();
+        press(&mut app, &[Key::Char('U'), Key::Char('y')], Instant::now());
+        app.upgrade_started(Err("no daemon service is installed".to_owned()));
+
+        app.installed_answered(Ok(later_answer.clone()));
+
+        assert!(!footer(&app).contains("did not start"), "{later_answer}");
+    }
+}
+
+#[test]
+fn a_status_read_before_the_upgrade_began_ends_nothing() {
+    let mut last = upgrade("failed", "stopping the daemon");
+    last["started_at_ms"] = 1.into();
+    for before in [serde_json::Value::Null, last] {
+        let mut app = app(OLD, OLD, OLD);
+        app.installed_answered(Ok(status_upgrading(before.clone())));
+        press(&mut app, &[Key::Char('U'), Key::Char('y')], Instant::now());
+        app.upgrade_started(Ok(()));
+
+        for stale in [Ok(status_upgrading(before)), Err("killed".to_owned())] {
+            app.installed_answered(stale);
+            assert_eq!(footer(&app), "starting the upgrade · V details");
+        }
+
+        let again = upgrade("failed", "stopping the daemon");
+        app.installed_answered(Ok(status_upgrading(again)));
+        assert!(footer(&app).contains("failed"), "{}", footer(&app));
+    }
+}
+
+#[test]
+fn a_refused_start_gives_way_to_an_upgrade_that_needs_the_owner() {
+    let mut app = upgradable();
+    press(&mut app, &[Key::Char('U'), Key::Char('y')], Instant::now());
+    app.upgrade_started(Err(
+        "the last upgrade left Torlek without its daemon".to_owned()
+    ));
+    let mut cut_short = upgrade("interrupted", "installing the new daemon");
+    cut_short["recovery"] = serde_json::json!(["a command"]);
+
+    app.installed_answered(Ok(status_upgrading(cut_short)));
+
+    assert!(text(&app).contains("prints the commands"), "{}", text(&app));
+}
+
+#[test]
+fn the_tui_is_not_reopened_on_a_release_whose_upgrade_still_runs() {
+    let mut app = app(OLD, OLD, OLD);
+    let mut answer: serde_json::Value = serde_json::from_str(&status(NEW)).unwrap();
+    answer["upgrade"] = upgrade("running", "waiting for the new daemon to answer");
+    app.installed_answered(Ok(answer.to_string()));
+
+    let details = open_details(&mut app);
+    press(&mut app, &[Key::Char('R')], Instant::now());
+
+    assert!(!details.contains("press R"), "{details}");
+    assert!(!app.take_reopen());
+}
+
+#[test]
+fn a_failed_download_points_to_the_shell_that_knows_the_proxy() {
+    for step in ["download", "check", "unpack"] {
+        let mut app = app(OLD, OLD, OLD);
+        let mut failed = upgrade("failed", "using the network");
+        failed["step"] = step.into();
+        app.installed_answered(Ok(status_upgrading(failed)));
+
+        let details = open_details(&mut app);
+
+        assert!(
+            details.contains(&format!("behind a proxy, run `torlek upgrade {NEW}`")),
+            "{step}: {details}"
+        );
+    }
+}

@@ -58,10 +58,14 @@ const DOWNLOAD_VARIABLES: [&str; 13] = [
 const BEFORE_STOP_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How long a started daemon may take to answer: it restores its sessions first.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(120);
-/// Overrides [`ANSWER_DEADLINE`]; whole seconds.
+/// Overrides [`ANSWER_DEADLINE`]; whole seconds, at least one.
 const ANSWER_VARIABLE: &str = "TORLEK_UPGRADE_WAIT_SECONDS";
 const ANSWER_PAUSE: Duration = Duration::from_secs(1);
 const REPORT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the upgrade's unit may take to record that it began.
+const BEGIN_DEADLINE: Duration = Duration::from_secs(10);
+const BEGIN_PAUSE: Duration = Duration::from_millis(50);
 
 pub(crate) fn run(arguments: &[OsString]) -> Result<ExitCode, String> {
     let (is_foreground, version) = match utf8_words(arguments)?[..] {
@@ -257,8 +261,11 @@ fn answer_deadline() -> Result<Duration, String> {
         Some(text) => text
             .to_str()
             .and_then(|seconds| seconds.parse().ok())
+            .filter(|seconds| *seconds > 0)
             .map(Duration::from_secs)
-            .ok_or_else(|| format!("{ANSWER_VARIABLE} is {text:?}, not a whole number of seconds")),
+            .ok_or_else(|| {
+                format!("{ANSWER_VARIABLE} is {text:?}, not a whole number of seconds above 0")
+            }),
     }
 }
 
@@ -359,7 +366,23 @@ fn print_alpha_warning(installed: &Installed) {
     }
 }
 
-/// Starts the upgrade in a unit of its own and returns.
+/// Whether `torlek upgrade` would start here for the release on offer: `U` in the TUI is
+/// offered on it.
+pub(super) fn can_start(installation: &Installation) -> bool {
+    let is_resolved = matches!(
+        status(installation),
+        Ok(last) if last.as_ref().is_none_or(|last| !progress::is_unresolved(last))
+    );
+    is_resolved
+        && known_offer(installation)
+            .and_then(|offer| plan(&offer.version.to_string()))
+            .and_then(|plan| {
+                refuse_other_directories(&plan, &installed_unit_variables(&plan.unit_text))
+            })
+            .is_ok()
+}
+
+/// Starts the upgrade in a unit of its own and returns once that has recorded its first step.
 fn start(plan: &Plan) -> Result<(), String> {
     // The unit asks both again, with the lock it keeps. Refused here, the owner is told now.
     let lock = progress::lock(&plan.lock)?;
@@ -388,7 +411,14 @@ fn start(plan: &Plan) -> Result<(), String> {
     command
         .args(["--", &program, "--profile", plan.profile.name()])
         .args(["upgrade", "--foreground", &plan.to]);
+    let last_attempt = recorded_attempt(plan)?;
     checked(&mut command)?;
+    wait_for_begin(&upgrade_unit(), BEGIN_DEADLINE, BEGIN_PAUSE, || {
+        Ok(recorded_attempt(plan)? != last_attempt)
+    })?;
+    if let Some(problem) = refused_in_its_unit(plan)? {
+        return Err(problem);
+    }
     outln!(
         "upgrading {} to {} as {}: `torlek tui` shows each step, and `{} upgrade` the last one",
         plan.from,
@@ -396,6 +426,45 @@ fn start(plan: &Plan) -> Result<(), String> {
         upgrade_unit(),
         crate::profile::command()
     );
+    Ok(())
+}
+
+fn recorded_attempt(plan: &Plan) -> Result<Option<Value>, String> {
+    let last = progress::read(&plan.progress, &plan.lock)?;
+    Ok(last.map(|last| last["started_at_ms"].clone()))
+}
+
+/// Why the unit refused the upgrade before its first step, as untrusted text like [`status`].
+fn refused_in_its_unit(plan: &Plan) -> Result<Option<String>, String> {
+    let last = progress::read(&plan.progress, &plan.lock)?;
+    Ok(last
+        .filter(|last| last["step"] == Step::Start.name())
+        .and_then(|last| {
+            last["problem"]
+                .as_str()
+                .map(super::release::printable_excerpt)
+        }))
+}
+
+/// `systemd-run` answers once the unit exists, not once the upgrade in it began.
+fn wait_for_begin(
+    unit: &str,
+    deadline: Duration,
+    pause: Duration,
+    mut has_begun: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while !has_begun()? {
+        if started.elapsed() >= deadline {
+            return Err(format!(
+                "{unit} recorded no first step within {} seconds: `journalctl --user -u {unit}` \
+                 says why; if it still runs, {}",
+                deadline.as_secs(),
+                progress::how_to_end(unit)
+            ));
+        }
+        std::thread::sleep(pause);
+    }
     Ok(())
 }
 
@@ -459,27 +528,33 @@ fn refuse_other_directories(
 /// Nobody reads what this prints but in the unit's log, so a refusal is recorded too.
 fn upgrade_alone(version: &str) -> Result<(), String> {
     let installation = installation()?;
-    let refused = |problem: String| match record_refusal(&installation, version, &problem) {
+    let progress = progress_path(&installation)?;
+    let lock_path = lock_path(&installation);
+    let refused = |problem: String, last: Result<Option<Value>, String>| match last
+        .and_then(|last| record_refusal(&installation, version, &problem, last))
+    {
         Ok(()) => Err(problem),
         Err(also) => Err(format!("{problem}; it could not be recorded: {also}")),
     };
-    let lock = match progress::lock(&lock_path(&installation)) {
+    let lock = match progress::lock(&lock_path) {
         Ok(lock) => lock,
-        Err(problem) => return refused(problem),
+        Err(problem) => return refused(problem, progress::read(&progress, &lock_path)),
     };
     progress::name_holder(&lock, &upgrade_unit())?;
     refuse_unresolved_upgrade(&installation)?;
     match plan(version) {
         Ok(plan) => upgrade(&plan),
-        Err(problem) => refused(problem),
+        Err(problem) => refused(problem, progress::read_as_holder(&progress)),
     }
 }
 
-/// Leaves the file to an upgrade that writes it, and to one that still needs its recovery
-/// commands.
-fn record_refusal(installation: &Installation, version: &str, problem: &str) -> Result<(), String> {
-    let path = progress_path(installation)?;
-    let last = progress::read(&path, &lock_path(installation))?;
+/// Leaves the file to a `last` upgrade that writes it, or still needs its recovery commands.
+fn record_refusal(
+    installation: &Installation,
+    version: &str,
+    problem: &str,
+    last: Option<Value>,
+) -> Result<(), String> {
     if last.is_some_and(|last| last["state"] == "running" || progress::is_unresolved(&last)) {
         return Ok(());
     }
@@ -487,6 +562,7 @@ fn record_refusal(installation: &Installation, version: &str, problem: &str) -> 
         .ok()
         .map(|offer| offer.version.to_string());
     Progress {
+        started_at_ms: chrono::Utc::now().timestamp_millis(),
         from: installation.installed.version.to_string(),
         to: version.to_owned(),
         step: Step::Start,
@@ -496,7 +572,7 @@ fn record_refusal(installation: &Installation, version: &str, problem: &str) -> 
         },
         if_interrupted: Vec::new(),
     }
-    .save_refused(&path, offer.as_deref())
+    .save_refused(&progress_path(installation)?, offer.as_deref())
 }
 
 /// The upgrade itself. An error means the new release is not running; whether the old one is
@@ -537,6 +613,7 @@ struct Journal<'plan> {
 impl<'plan> Journal<'plan> {
     fn begin(plan: &'plan Plan) -> Result<Self, String> {
         let progress = Progress {
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
             from: plan.from.clone(),
             to: plan.to.clone(),
             step: Step::Download,
