@@ -712,6 +712,31 @@ async fn storage_database_prune_reports_what_it_retired() {
 }
 
 #[tokio::test]
+async fn storage_database_prune_says_a_busy_checkpoint_left_the_wal_and_is_tried_again() {
+    let Reply::StorageDatabase {
+        mut database,
+        applied,
+    } = database_report(2, &[])
+    else {
+        unreachable!("database_report builds a StorageDatabase reply");
+    };
+    database.wal_checkpoint_busy = true;
+    let (_, code, stdout) = against_scripted(
+        &["storage", "database", "prune"],
+        Reply::StorageDatabase { database, applied },
+    )
+    .await;
+
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains(
+            "WAL checkpoint busy: the WAL was not truncated; the next scheduled checkpoint tries again"
+        ),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
 async fn storage_database_prune_fails_when_it_stopped_early() {
     let (_, code, stdout) = against_scripted(
         &["storage", "database", "prune"],

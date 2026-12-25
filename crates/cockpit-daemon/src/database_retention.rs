@@ -21,8 +21,8 @@ const RUN_PAGE: u32 = 256;
 const PASS_LIMIT: u64 = 16_384;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 const BACKUPS_DIR: &str = "backups";
-/// How long a busy WAL checkpoint is tried again, the tries included: each one copies the
-/// whole WAL again and holds the writer meanwhile.
+/// How long a busy WAL checkpoint is tried again; the last try starts when it ends. The
+/// tries count against it: each one copies the whole WAL again and holds the writer meanwhile.
 const CHECKPOINT_PATIENCE: Duration = Duration::from_secs(3);
 /// The pause after the first busy try; each later one doubles.
 const FIRST_CHECKPOINT_PAUSE: Duration = Duration::from_millis(25);
@@ -80,11 +80,11 @@ async fn checkpoint_between_reads(database: &Database) -> Result<Checkpoint, coc
     let mut pause = FIRST_CHECKPOINT_PAUSE;
     loop {
         let checkpoint = database.checkpoint().await?;
-        let next_try = tokio::time::Instant::now() + pause;
-        if !checkpoint.is_busy || next_try > deadline {
+        let now = tokio::time::Instant::now();
+        if !checkpoint.is_busy || now >= deadline {
             return Ok(checkpoint);
         }
-        tokio::time::sleep_until(next_try).await;
+        tokio::time::sleep_until(deadline.min(now + pause)).await;
         pause *= 2;
     }
 }
@@ -340,7 +340,7 @@ pub(crate) async fn maintain_forever(
                 tracing::warn!(
                     ?checkpoint,
                     "the WAL checkpoint stayed busy and did not truncate the WAL; retrying next \
-                     period (at log level debug, turso_core logs why)"
+                     period (a bare TORLEK_LOG_LEVEL=debug logs why, from turso_core)"
                 );
             }
             Ok(_) => {}
@@ -433,6 +433,20 @@ mod tests {
 
         assert!(!checkpoint.unwrap().is_busy);
         assert_eq!(database.file_sizes().unwrap().wal_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_waits_for_a_read_that_ends_just_before_its_patience_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = scratch_database(&directory).await;
+        let read = database.read().await.unwrap();
+
+        let (checkpoint, ()) = tokio::join!(checkpoint_between_reads(&database), async {
+            tokio::time::sleep(CHECKPOINT_PATIENCE - Duration::from_millis(500)).await;
+            drop(read);
+        });
+
+        assert!(!checkpoint.unwrap().is_busy);
     }
 
     #[tokio::test]

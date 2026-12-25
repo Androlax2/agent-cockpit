@@ -678,7 +678,7 @@ fn print_database(database: &DatabaseStorageView, applied: bool) {
     }
     if database.wal_checkpoint_busy {
         outln!(
-            "WAL checkpoint busy: a reader held the WAL, so it did not shrink; the hourly checkpoint finishes it"
+            "WAL checkpoint busy: the WAL was not truncated; the next scheduled checkpoint tries again"
         );
     }
     if database.truncated {
