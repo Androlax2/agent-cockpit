@@ -356,3 +356,21 @@ async fn database_retention_refuses_the_agent_socket() {
     assert_eq!(refusal.code, ErrorCode::NotAuthorized);
     assert_eq!(database_report(&home, false).await.0.sessions, OLD_SESSION);
 }
+
+/// #1511: each commit wakes the daemon's readers, so a pass checkpoints among their reads.
+#[tokio::test]
+async fn the_retention_pass_truncates_the_wal_while_the_daemon_reads() {
+    /// Below what the migrations alone leave in the WAL, above what one pass writes.
+    const TRUNCATED_BELOW: u64 = 256 * 1024;
+    let (home, _daemon) = started_with_old_history("").await;
+
+    for pass in 1..=5 {
+        let (report, _) = database_report(&home, true).await;
+
+        assert!(!report.wal_checkpoint_busy, "pass {pass}: {report:?}");
+        assert!(
+            report.wal_bytes < TRUNCATED_BELOW,
+            "pass {pass}: {report:?}"
+        );
+    }
+}

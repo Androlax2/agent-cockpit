@@ -7,6 +7,7 @@ use crate::storage::Context;
 use cockpit_protocol::{
     BackupView, DatabaseStorageView, ErrorCode, Outcome, PayloadRetentionView, ProtocolError, Reply,
 };
+use cockpit_turso::{Checkpoint, Database};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +21,11 @@ const RUN_PAGE: u32 = 256;
 const PASS_LIMIT: u64 = 16_384;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 const BACKUPS_DIR: &str = "backups";
+/// How long a busy WAL checkpoint is tried again; the last try starts when it ends. The
+/// tries count against it: each one copies the whole WAL again and holds the writer meanwhile.
+const CHECKPOINT_PATIENCE: Duration = Duration::from_secs(3);
+/// The pause after the first busy try; each later one doubles.
+const FIRST_CHECKPOINT_PAUSE: Duration = Duration::from_millis(25);
 
 /// The owner's `[storage] database_*` and `feed_history_changes` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +71,24 @@ fn internal(error: impl std::fmt::Display) -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, error.to_string())
 }
 
+/// Checkpoints the WAL in a gap between the daemon's own reads. Turso's checkpoint does not
+/// wait: one read transaction open anywhere makes it busy, and the daemon's workers read for
+/// a few milliseconds after every commit and on timers that share their start with this one
+/// (#1511). The writer is free between tries.
+async fn checkpoint_between_reads(database: &Database) -> Result<Checkpoint, cockpit_turso::Error> {
+    let deadline = tokio::time::Instant::now() + CHECKPOINT_PATIENCE;
+    let mut pause = FIRST_CHECKPOINT_PAUSE;
+    loop {
+        let checkpoint = database.checkpoint().await?;
+        let now = tokio::time::Instant::now();
+        if !checkpoint.is_busy || now >= deadline {
+            return Ok(checkpoint);
+        }
+        tokio::time::sleep_until(deadline.min(now + pause)).await;
+        pause *= 2;
+    }
+}
+
 /// Reports, and with `apply` retires, what the owner's policy selects.
 pub(crate) async fn pass(context: &Context, apply: bool) -> Result<Reply, ProtocolError> {
     let policy = &context.retention;
@@ -84,7 +108,7 @@ pub(crate) async fn pass(context: &Context, apply: bool) -> Result<Reply, Protoc
         run_outputs.retired_bytes = retired.retired_bytes;
         truncated |= left_some;
         failures.extend(error);
-        match context.database.checkpoint().await {
+        match checkpoint_between_reads(&context.database).await {
             Ok(checkpoint) => wal_checkpoint_busy = checkpoint.is_busy,
             Err(error) => failures.push(format!("WAL checkpoint: {error}")),
         }
@@ -311,11 +335,12 @@ pub(crate) async fn maintain_forever(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        match context.database.checkpoint().await {
+        match checkpoint_between_reads(&context.database).await {
             Ok(checkpoint) if checkpoint.is_busy => {
                 tracing::warn!(
                     ?checkpoint,
-                    "the WAL checkpoint was busy and did not truncate the WAL; retrying next period"
+                    "the WAL checkpoint stayed busy and did not truncate the WAL; retrying next \
+                     period (a bare TORLEK_LOG_LEVEL=debug logs why, from turso_core)"
                 );
             }
             Ok(_) => {}
@@ -388,6 +413,52 @@ async fn prune_automatically(context: &Context, shared: &crate::server::Shared) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn scratch_database(directory: &tempfile::TempDir) -> Database {
+        Database::open(&directory.path().join("state.db"), &crate::MIGRATION_SETS)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_waits_for_a_short_read_to_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = scratch_database(&directory).await;
+        let read = database.read().await.unwrap();
+
+        let (checkpoint, ()) = tokio::join!(checkpoint_between_reads(&database), async {
+            tokio::time::sleep(FIRST_CHECKPOINT_PAUSE * 2).await;
+            drop(read);
+        });
+
+        assert!(!checkpoint.unwrap().is_busy);
+        assert_eq!(database.file_sizes().unwrap().wal_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_waits_for_a_read_that_ends_just_before_its_patience_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = scratch_database(&directory).await;
+        let read = database.read().await.unwrap();
+
+        let (checkpoint, ()) = tokio::join!(checkpoint_between_reads(&database), async {
+            tokio::time::sleep(CHECKPOINT_PATIENCE - Duration::from_millis(500)).await;
+            drop(read);
+        });
+
+        assert!(!checkpoint.unwrap().is_busy);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_gives_up_on_a_read_that_does_not_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = scratch_database(&directory).await;
+        let _read = database.read().await.unwrap();
+
+        let checkpoint = checkpoint_between_reads(&database).await.unwrap();
+
+        assert!(checkpoint.is_busy, "{checkpoint:?}");
+    }
 
     #[test]
     fn the_cutoff_is_the_retention_before_now() {

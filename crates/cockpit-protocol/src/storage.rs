@@ -178,8 +178,8 @@ pub struct DatabaseStorageView {
     /// The pass stopped at its bound: further sessions were neither counted nor retired, or
     /// run outputs were left for the next pass.
     pub truncated: bool,
-    /// The pass's WAL checkpoint found a reader still on the WAL, so the WAL did not shrink;
-    /// the hourly checkpoint finishes it.
+    /// The pass's WAL checkpoint stayed busy, usually on a reader, so the WAL was not
+    /// truncated; the next scheduled checkpoint tries again.
     pub wal_checkpoint_busy: bool,
     /// What this report or pass could not do, each with why.
     pub failures: Vec<String>,

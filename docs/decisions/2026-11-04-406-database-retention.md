@@ -32,7 +32,10 @@ Issue #406. Decided by Theo on 2026-11-04 (option A for PR 3, the Database line 
   hard-coded cap; the hourly discard keeps the newest commits as before (#41).
 - **Compaction is a WAL checkpoint, not `VACUUM`.** In-place `VACUUM` is experimental in
   Turso and report 04 forbids it. A supervised task runs `PRAGMA wal_checkpoint(TRUNCATE)`
-  every `database_maintenance_interval_minutes` (60) and after each applied pass. Freed
+  every `database_maintenance_interval_minutes` (60) and after each applied pass, retrying
+  for up to 3 seconds while the daemon's own reads hold the WAL (#1511). Sustained
+  back-to-back writes, each waking those readers, can keep every try busy: the WAL then
+  grows, and a warning says so each period, until a later checkpoint finds a gap. Freed
   pages are reused, not returned to the filesystem; apparent bytes are not reclaimed space.
 - **Backups are `VACUUM INTO` copies, kept N.** The same task writes
   `state/<profile>/backups/state-<secs>.db` when none exists, when the newest is older than

@@ -368,6 +368,12 @@ keeps `storage.database_backups_kept`, and, only with `storage.database_prune_au
 runs the retention pass on the Bulk lane. The owner-only `storage-database` request reports
 the pass, and with `apply` runs it (`docs/decisions/2026-11-04-406-database-retention.md`).
 
+Turso's checkpoint does not wait for readers: one open read transaction makes it busy, and
+the daemon's own workers read after every commit. So both callers try a busy one again
+for up to 3 seconds (#1511). One that stays busy is logged. Turso's own
+`PRAGMA wal_checkpoint failed` line gives the reason, only with a bare
+`TORLEK_LOG_LEVEL=debug`: a `component=debug` directive names Torlek's crates, not Turso.
+
 ## Quota polling (#58)
 
 A supervised task (`src/usage.rs`) reads the plan windows of each provider that reports
