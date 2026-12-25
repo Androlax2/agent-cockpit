@@ -58,7 +58,7 @@ const DOWNLOAD_VARIABLES: [&str; 13] = [
 const BEFORE_STOP_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How long a started daemon may take to answer: it restores its sessions first.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(120);
-/// Overrides [`ANSWER_DEADLINE`]; whole seconds.
+/// Overrides [`ANSWER_DEADLINE`]; whole seconds, at least one.
 const ANSWER_VARIABLE: &str = "TORLEK_UPGRADE_WAIT_SECONDS";
 const ANSWER_PAUSE: Duration = Duration::from_secs(1);
 const REPORT_DEADLINE: Duration = Duration::from_secs(10);
@@ -261,8 +261,11 @@ fn answer_deadline() -> Result<Duration, String> {
         Some(text) => text
             .to_str()
             .and_then(|seconds| seconds.parse().ok())
+            .filter(|seconds| *seconds > 0)
             .map(Duration::from_secs)
-            .ok_or_else(|| format!("{ANSWER_VARIABLE} is {text:?}, not a whole number of seconds")),
+            .ok_or_else(|| {
+                format!("{ANSWER_VARIABLE} is {text:?}, not a whole number of seconds above 0")
+            }),
     }
 }
 
@@ -519,27 +522,33 @@ fn refuse_other_directories(
 /// Nobody reads what this prints but in the unit's log, so a refusal is recorded too.
 fn upgrade_alone(version: &str) -> Result<(), String> {
     let installation = installation()?;
-    let refused = |problem: String| match record_refusal(&installation, version, &problem) {
+    let progress = progress_path(&installation)?;
+    let lock_path = lock_path(&installation);
+    let refused = |problem: String, last: Result<Option<Value>, String>| match last
+        .and_then(|last| record_refusal(&installation, version, &problem, last))
+    {
         Ok(()) => Err(problem),
         Err(also) => Err(format!("{problem}; it could not be recorded: {also}")),
     };
-    let lock = match progress::lock(&lock_path(&installation)) {
+    let lock = match progress::lock(&lock_path) {
         Ok(lock) => lock,
-        Err(problem) => return refused(problem),
+        Err(problem) => return refused(problem, progress::read(&progress, &lock_path)),
     };
     progress::name_holder(&lock, &upgrade_unit())?;
     refuse_unresolved_upgrade(&installation)?;
     match plan(version) {
         Ok(plan) => upgrade(&plan),
-        Err(problem) => refused(problem),
+        Err(problem) => refused(problem, progress::read_as_holder(&progress)),
     }
 }
 
-/// Leaves the file to an upgrade that writes it, and to one that still needs its recovery
-/// commands.
-fn record_refusal(installation: &Installation, version: &str, problem: &str) -> Result<(), String> {
-    let path = progress_path(installation)?;
-    let last = progress::read(&path, &lock_path(installation))?;
+/// Leaves the file to a `last` upgrade that writes it, or still needs its recovery commands.
+fn record_refusal(
+    installation: &Installation,
+    version: &str,
+    problem: &str,
+    last: Option<Value>,
+) -> Result<(), String> {
     if last.is_some_and(|last| last["state"] == "running" || progress::is_unresolved(&last)) {
         return Ok(());
     }
@@ -557,7 +566,7 @@ fn record_refusal(installation: &Installation, version: &str, problem: &str) -> 
         },
         if_interrupted: Vec::new(),
     }
-    .save_refused(&path, offer.as_deref())
+    .save_refused(&progress_path(installation)?, offer.as_deref())
 }
 
 /// The upgrade itself. An error means the new release is not running; whether the old one is

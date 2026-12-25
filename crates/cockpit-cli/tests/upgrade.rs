@@ -528,18 +528,20 @@ fn a_new_daemon_that_runs_without_answering_is_rolled_back_at_the_deadline() {
 fn a_wait_that_is_not_a_number_of_seconds_starts_no_upgrade() {
     let home = Home::new();
 
-    let refused = home
-        .command(&["upgrade", NEW])
-        .env("TORLEK_UPGRADE_WAIT_SECONDS", "2m")
-        .output()
-        .unwrap();
+    for wait in ["2m", "0", ""] {
+        let refused = home
+            .command(&["upgrade", NEW])
+            .env("TORLEK_UPGRADE_WAIT_SECONDS", wait)
+            .output()
+            .unwrap();
 
-    assert!(!refused.status.success());
-    assert!(
-        stderr(&refused).contains("TORLEK_UPGRADE_WAIT_SECONDS"),
-        "{}",
-        stderr(&refused)
-    );
+        assert!(!refused.status.success(), "{wait:?}");
+        assert!(
+            stderr(&refused).contains("TORLEK_UPGRADE_WAIT_SECONDS"),
+            "{wait:?}: {}",
+            stderr(&refused)
+        );
+    }
     assert_eq!(home.text("units"), "");
 }
 
@@ -948,6 +950,21 @@ fn the_downloads_get_the_owners_proxy_without_showing_it_in_the_process_list() {
         "{}",
         home.text("units")
     );
+}
+
+/// `systemctl --user stop` on the upgrade's unit while it downloads leaves such a record.
+#[test]
+fn a_refusal_replaces_the_record_of_an_upgrade_ended_before_the_stop() {
+    let home = Home::new();
+    home.leave_cut_short(NEW, &json!([]));
+
+    let refused = home.torlek(&["upgrade", "--foreground", "0.1.0-alpha.2"]);
+
+    assert!(!refused.status.success());
+    let shown = status(&home)["upgrade"].clone();
+    assert_eq!(shown["state"], "failed", "{shown}");
+    assert_eq!(shown["step"], "start", "{shown}");
+    assert_eq!(shown["to"], "0.1.0-alpha.2", "{shown}");
 }
 
 #[test]
