@@ -178,7 +178,7 @@ fn print_restart_hint(running_release: &str) {
 }
 
 /// A capability whose migrations the database holds beyond what the daemon's binary knows.
-fn is_schema_compatible(report: &VersionReportView) -> bool {
+pub(crate) fn is_schema_compatible(report: &VersionReportView) -> bool {
     report
         .schema
         .iter()

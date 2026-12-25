@@ -190,11 +190,14 @@ download_verified() {
     verify_archive
 }
 
-# Whether every file of the archive is in $target with the same content.
+# Whether every file of the archive is in $target with the same content. Its caller tests it,
+# which turns `set -e` off in here: each step says itself that it failed.
 same_as_archive() {
-    tar -xzf "$archive" -C "$work" --no-same-owner
-    tar -tzf "$archive" | grep -v '/$' >"$work/files"
-    (cd "$work" && while IFS= read -r file; do sha256sum -- "$file"; done <files) >"$work/contents"
+    tar -xzf "$archive" -C "$work" --no-same-owner || return 1
+    tar -tzf "$archive" >"$work/members" || return 1
+    grep -v '/$' "$work/members" >"$work/files" || return 1
+    (cd "$work" && while IFS= read -r file; do sha256sum -- "$file" || exit 1; done <files) \
+        >"$work/contents" || return 1
     (cd "$library" && sha256sum --check --status "$work/contents") 2>/dev/null
 }
 

@@ -432,6 +432,34 @@ class InstallScriptTest(InstallFixture):
         self.assertIn("differs from the release's archive", result.stderr)
         self.assert_installed(OLDER)
 
+    def test_no_link_never_calls_a_release_intact_when_comparing_it_failed(self):
+        """As on a full disk: the program that differs is the one the comparison misses."""
+        self.publish(NEWER, OLDER)
+        self.assertEqual(self.install("--version", NEWER).returncode, 0)
+        self.assertEqual(self.install("--version", OLDER).returncode, 0)
+        planted = self.library / bundle_name(NEWER) / "bin/torlek"
+        planted.write_text("#!/bin/sh\necho planted\n")
+        real = {tool: shutil.which(tool) for tool in ("tar", "sha256sum")}
+        failures = {
+            "tar": f"""case $1 in
+-xzf) {real["tar"]} "$@" --exclude='*/bin/torlek'; exit 2 ;;
+esac
+exec {real["tar"]} "$@\"""",
+            "sha256sum": f"""case $* in
+"-- "*/bin/torlek) exit 1 ;;
+esac
+exec {real["sha256sum"]} "$@\"""",
+        }
+        for tool, body in failures.items():
+            with self.subTest(tool):
+                self.fake(tool, body)
+                result = self.install("--no-link", "--version", NEWER)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn("intact", result.stdout)
+                self.assert_installed(OLDER)
+            (self.tools / tool).unlink()
+            (self.tools / tool).symlink_to(real[tool])
+
     def test_no_link_checks_the_checksums_of_a_release_already_unpacked(self):
         self.publish(NEWER, OLDER)
         self.assertEqual(self.install("--version", NEWER).returncode, 0)

@@ -206,7 +206,7 @@ A command that outlived a daemon restart cannot be stopped this way: end it on t
 `--since` keeps the decisions made from that time on, a time ago (`90s`, `30m`, `2h`, `1d`) or an RFC 3339 time.
 
 To remove a finished run's stored output, run `torlek approval purge-output ID`; database retention does the same after `[storage] database_retention_days`.
-The daily database backups still hold it until they age out (`[storage] database_backups_kept`, 7 by default, in the state directory's `backups` folder); delete the copies taken after the run to remove it sooner.
+The daily database backups still hold it until they age out (`[storage] database_backups_kept`, 7 by default, in the state directory's `backups` folder); delete the copies taken after the run to remove it sooner. The copy an upgrade made in the `upgrade` folder beside it holds it too, until the next upgrade: delete that one as well.
 The cleared text can stay in the database file's unused pages until SQLite reuses them, and what the agent already received stays in its own conversation.
 
 ### Network requests
@@ -384,7 +384,8 @@ Unknown keys fail with the file and line. See the [current configuration guide](
 | Torlek operational logs | `~/.local/state/torlek/logs/` |
 | Each session's temporary files (its `TMPDIR`), removed when the session ends | `~/.local/state/torlek/tmp/<session>/` |
 | Cache | `~/.cache/torlek/` |
-| Update choices and the last release check (`update.json`) | `~/.local/state/torlek/` |
+| Update choices and the last release check (`update.json`), the last upgrade (`upgrade.json`) | `~/.local/state/torlek/` |
+| The database as it was before the last upgrade | `~/.local/state/torlek/upgrade/` |
 | Sockets and instance lock | `$XDG_RUNTIME_DIR/torlek/`, or the state directory's `run/` when unset |
 
 `torlek storage` lists each session's temporary folder and its size, then one row per area
@@ -815,7 +816,7 @@ jq -c --argjson now "$(date +%s)" '
 
 ## Updates
 
-Torlek tells you when a newer release is available. It never downloads, installs, restarts the daemon or stops a session for you: it prints the commands, and you run them.
+Torlek tells you when a newer release is available, and `torlek upgrade VERSION` installs it. Nothing is downloaded, installed or restarted until you ask.
 
 - **When it checks.** At most once a day, when you run `torlek doctor` or `torlek session list` in a terminal, or while `torlek tui` is open, with a 3 second limit and the answer cached. Offline, rate-limited or failed checks print nothing and are not retried until the next day. Piped output, scripts and agent sessions never check or print a notice. A notice appears at most once a day.
 - **What it offers.** The newest release of your channel or the next one (an alpha installation is offered the next beta; a beta installation is never offered an alpha), never an older one, a draft, or a release without an archive for your platform. A build that is not from a release archive has nothing to compare.
@@ -823,13 +824,18 @@ Torlek tells you when a newer release is available. It never downloads, installs
 
   | Command | Effect |
   | --- | --- |
-  | `torlek update` | Shows the cached release, its notes and the commands to update. Changes nothing. |
+  | `torlek update` | Shows the cached release, its notes and how to update. Changes nothing. |
+  | `torlek upgrade` | Says what an upgrade would do and how the last one ended. Changes nothing. |
+  | `torlek upgrade VERSION` | Installs the offered release. |
   | `torlek update later` | No reminders for 3 days. |
   | `torlek update skip` | No reminders about the offered version; a newer release is announced again. |
   | `torlek update checks off` / `on` | Turns automatic checks off or on. |
   | `torlek update check` | Asks the release list now, even with checks off. |
 
-- **The update route.** For an installation unpacked as the README shows, `torlek update` prints the README's download, checksum and unpack commands for the new version, then `torlek daemon install`, which replaces the running daemon (stop, then start) while agent sessions keep running. Alpha releases may reset your data: read the release notes first.
+- **Upgrading.** `torlek upgrade VERSION` works for an installation unpacked as the README shows, on systemd. It downloads the new release's `install.sh`, checks it against the release's checksums (and its provenance when `gh` is logged in), and unpacks the release beside the installed one. Then it stops the daemon, backs up the state database, switches `torlek` to the new release, installs its daemon and waits for it to answer. Running sessions continue on their old bundle; the daemon is away for a few seconds. It runs as its own user service, so you can close the terminal. Alpha releases may reset your data: read the release notes first.
+- **When an upgrade fails.** Up to the daemon's stop, nothing of the installed release has changed; those steps, downloads included, may take 30 minutes together, and `torlek upgrade` names the user service to stop if you do not want to wait. After it, Torlek puts the previous release, its database and its daemon back when the new daemon does not answer within two minutes (`TORLEK_UPGRADE_WAIT_SECONDS=300 torlek upgrade VERSION` gives it five), stops by itself, or does not know the database's schema. `torlek upgrade` names the step that failed and why. If going back failed too, or the upgrade was cut short (a power cut), it prints the commands that bring the previous release back. Run them before you upgrade again; once the installed release's daemon answers, they are no longer shown, because restoring the old database then would lose newer work.
+- **Who can upgrade.** You, from your own terminal: `torlek upgrade` refuses inside an agent session. That stops an accident. What keeps an agent away from your installation is its sandbox: with `agents.sandbox = "off"` an agent can run `install.sh` itself, like any other program of yours.
+- **By hand.** `torlek update` also prints the README's download, checksum and unpack commands for the new version, then `torlek daemon install`, which replaces the running daemon (stop, then start) while agent sessions keep running.
 - **In the TUI.** The last row of every screen names the installed release, for example `torlek 0.1.0-alpha.9`. A newer release shows beside it, such as `torlek 0.1.0-alpha.9 -> 0.1.0-alpha.10 available`; press `V` for its release notes and link. `later`, `skip` and `checks off` remove the marker within a few seconds, and nothing is marked offline with nothing cached. The check runs apart from drawing and keys. On a phone-width terminal the row is left out while a session is open full screen. An archive unpacked outside `~/.local/lib/torlek` is not followed to a later one: the row names the release `torlek tui` was run from.
 - **When the parts differ.** After an install, the row names the installed release, the running TUI and the running daemon, and counts the sessions on an older bundle. `V` lists those sessions and says how to bring each part up to date: press `R` there to reopen the TUI on the installed release, restart the daemon with `torlek daemon install`, then restart each session (`r` in the list). A TUI from before this row (0.1.0-alpha.9 and earlier) stays open across `torlek tui` until the manager session is closed.
 - **After an update.** `torlek version --all` names the release the running daemon runs and each live session's bundle, so "installed, but this daemon and these sessions still run the previous release" reads as a normal, explained state. A daemon of another release than the installed one is told to stop and start; a session keeps its bundle until it is restarted.
