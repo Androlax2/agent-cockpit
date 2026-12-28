@@ -3,6 +3,7 @@
 //! project registry and the configuration), lets `cockpit-readiness` assess them, and converts
 //! the report to the wire. The statuses and next actions live in that crate; this file maps.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -219,8 +220,24 @@ async fn report(
             .chain(owner.project_sandbox.values())
             .any(|mode| *mode == cockpit_config::AgentSandbox::Required),
     };
+    // A session kept sandboxed signs in at its next launch as the project's others did (#1520).
+    let kept_sandboxed: Vec<_> = context
+        .sessions
+        .kept_sessions()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|kept| {
+            kept.recorded == cockpit_config::AgentSandbox::Required
+                && checkout
+                    .as_ref()
+                    .is_none_or(|checkout| checkout.project.as_str() == kept.project)
+        })
+        .collect();
     for fact in &mut host.providers {
-        if has_sandboxed_sessions && let Ok(found) = fact.found.as_mut() {
+        let is_sandboxed =
+            has_sandboxed_sessions || kept_sandboxed.iter().any(|kept| kept.provider == fact.name);
+        if is_sandboxed && let Ok(found) = fact.found.as_mut() {
             // A failure that is not the credential file's is no row about the file.
             found.sandbox_credentials = context
                 .sessions
@@ -524,11 +541,20 @@ async fn host_facts(context: &Context) -> Result<HostFacts, String> {
         .map(|project| project.name.to_string())
         .collect();
     drop(read);
-    let kept_unsandboxed = context
+    let mut kept_unsandboxed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for kept in context
         .sessions
-        .kept_unsandboxed()
+        .kept_sessions()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+    {
+        if kept.recorded == cockpit_config::AgentSandbox::Off {
+            kept_unsandboxed
+                .entry(kept.project)
+                .or_default()
+                .push(kept.id.to_string());
+        }
+    }
     let owner = context.sessions.owner_settings();
     Ok(HostFacts {
         platform: platform(context.sandbox.platform()),

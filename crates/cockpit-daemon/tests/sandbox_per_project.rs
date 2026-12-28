@@ -679,6 +679,41 @@ async fn doctor_names_the_sessions_kept_unsandboxed_on_their_projects_line() {
     assert!(!after.contains("kept UNSANDBOXED"), "{after}");
 }
 
+/// Its next wake or restore needs the sandboxed sign-in, whatever its project's mode is now.
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_checks_the_sandboxed_sign_in_of_a_session_kept_sandboxed() {
+    let launched = launched_under(COMMANDED_REQUIRED).await;
+    let (home, client, id) = (&launched.home, &launched.client, &launched.session.id);
+    let (app_root, _) = home.project(client, "app").await;
+    reload(home, "[agents]\nsandbox = \"off\"\n").await;
+    let doctor_of = async |root: &Path| {
+        let output = home
+            .cockpit(&["doctor", "--project", root.to_str().unwrap()], &[])
+            .await;
+        text(&output.stdout)
+    };
+
+    let everywhere = home.cockpit(&["doctor"], &[]).await;
+    let commanded = doctor_of(&launched.root).await;
+    let app = doctor_of(&app_root).await;
+    session_operation(
+        client,
+        Command::SessionEnd {
+            session: id.clone(),
+        },
+    )
+    .await;
+    wait_for_state(client, id, |state| *state == SessionStateView::Ended).await;
+    let after = doctor_of(&launched.root).await;
+
+    let row = "provider claude sandboxed sign-in";
+    let everywhere = text(&everywhere.stdout);
+    assert!(everywhere.contains(row), "{everywhere}");
+    assert!(commanded.contains(row), "{commanded}");
+    assert!(!app.contains(row), "{app}");
+    assert!(!after.contains(row), "{after}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn doctor_names_a_project_sandbox_key_that_names_no_registered_project() {
     let home = Home::new();

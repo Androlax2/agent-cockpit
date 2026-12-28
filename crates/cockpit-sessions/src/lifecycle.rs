@@ -2,7 +2,7 @@
 //! operations on one session cannot interleave and a daemon that stopped midway finishes or
 //! repairs the transition at its next start ([`Sessions::restore`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2109,28 +2109,33 @@ impl Sessions {
         ))
     }
 
-    /// The sessions, by project name, that are not ended and still run unsandboxed as their
-    /// first launch did, though their project's mode is `required` (#1520).
-    pub async fn kept_unsandboxed(&self) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    /// The sessions that are not ended and keep a recorded mode their project no longer has
+    /// (#1520).
+    pub async fn kept_sessions(&self) -> Result<Vec<KeptSession>, Error> {
         let owner = self.owner_settings();
-        let mut kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut kept = Vec::new();
         for session in self.list(false).await? {
             let first_was_sandboxed = {
                 let read = self.database.read().await?;
                 cockpit_sandbox::first_launch_was_sandboxed(&read, session.id.as_str()).await?
             };
-            if first_was_sandboxed != Some(false) {
-                continue;
-            }
+            let recorded = match first_was_sandboxed {
+                Some(true) => AgentSandbox::Required,
+                Some(false) => AgentSandbox::Off,
+                None => continue,
+            };
             let project = match self.checkout_containing(&session.working_dir).await {
                 Ok((checkout, _)) => checkout.project.as_str().to_owned(),
                 Err(Error::NotInProject { .. }) => continue,
                 Err(error) => return Err(error),
             };
-            if owner.sandbox_of(&project) == AgentSandbox::Required {
-                kept.entry(project)
-                    .or_default()
-                    .push(session.id.to_string());
+            if owner.sandbox_of(&project) != recorded {
+                kept.push(KeptSession {
+                    id: session.id,
+                    provider: session.provider.as_str().to_owned(),
+                    project,
+                    recorded,
+                });
             }
         }
         Ok(kept)
@@ -4778,6 +4783,16 @@ fn kept_sandbox(
         owner.sandbox_key_of(project),
         current.as_str()
     ))
+}
+
+/// A session that keeps its first launch's `recorded` mode though its project's is now the
+/// other one (#1520).
+#[derive(Debug, Clone)]
+pub struct KeptSession {
+    pub id: SessionId,
+    pub provider: String,
+    pub project: String,
+    pub recorded: AgentSandbox,
 }
 
 /// What each gate of a launch of `provider` found, in launch order, without launching

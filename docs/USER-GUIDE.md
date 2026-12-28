@@ -550,10 +550,10 @@ agent-cockpit = "required"
 `torlek doctor` shows the default and one `sandbox of PROJECT` line per exception; a name that is no registered project blocks there. `torlek doctor --project DIR` and `torlek sandbox show DIR` show that project's mode.
 
 A session keeps the mode of its first launch, whatever you change later: a wake, resume, restart or restore launches it as it first ran. When that is not its project's mode any more, `torlek session show ID` prints a `sandbox: kept ...` line, the daemon logs it at each launch, and `torlek doctor` names every open session kept unsandboxed. To move the work to the new mode, start a new session.
-A session Torlek has no recorded mode for is refused; start a new one.
+A session Torlek has no recorded mode for is refused; start a new one. This can happen once, at an upgrade: an open session last launched by a Torlek too old to record the mode goes to `failed` when the new daemon starts, under `"off"` too.
 
 A sandboxed session that may start sessions cannot start one in a project whose agents run unsandboxed: the start is refused before you are asked, and names the setting. Start that session yourself with `torlek session new`.
-It can still message an unsandboxed session, and wake it, when you gave it `message-sessions` over that session. Sessions that share a checkout also share its files, so an unsandboxed one may run what a sandboxed one wrote there.
+It can still message an unsandboxed session, and wake it, when you gave it `message-sessions` over that session. Sessions that share a checkout also share its files, `.claude/` and `.mcp.json` included, so an unsandboxed one may run what a sandboxed one wrote there, with your rights. A message or a daemon restart is enough to launch it again, without you. After you turn a project to `"required"`, end the sessions `torlek doctor` names as kept unsandboxed.
 
 `agents.desktop_session` stays one setting for all projects. The sandbox refuses every launch under `"shared"` while your desktop session is imported, so one project with `"required"` means `"withheld"` for all.
 
