@@ -1337,20 +1337,27 @@ fn project_add_under_an_unsandboxed_setting_offers_no_github_grant() {
 /// #1520: the offer follows the added project's own mode, not the default.
 #[test]
 fn project_add_offers_the_github_grant_by_the_projects_own_sandbox_mode() {
-    let home = TestHome::new();
-    home.allow_unsandboxed();
-    home.set_project_sandbox("app", "required");
-    let _daemon = home.start();
-    let sandboxed = home.project("app");
-    let unsandboxed = home.project("site");
+    for (own_mode, is_offered) in [("required", true), ("off", false)] {
+        let home = TestHome::new();
+        if is_offered {
+            home.allow_unsandboxed();
+        } else {
+            home.require_sandbox();
+        }
+        home.set_project_sandbox("app", own_mode);
+        let _daemon = home.start();
+        let root = home.project("app");
 
-    let app = home.cockpit(&["project", "add", sandboxed.to_str().unwrap()]);
-    let site = home.cockpit(&["project", "add", unsandboxed.to_str().unwrap()]);
+        let added = home.cockpit(&["project", "add", root.to_str().unwrap()]);
 
-    let app = String::from_utf8(app.stderr).unwrap();
-    assert!(app.contains("network grant app github.com"), "{app}");
-    let site = String::from_utf8(site.stderr).unwrap();
-    assert!(!site.contains("network grant"), "{site}");
+        assert!(added.status.success(), "{added:?}");
+        let printed = String::from_utf8(added.stderr).unwrap();
+        assert_eq!(
+            printed.contains("network grant app github.com"),
+            is_offered,
+            "{own_mode}: {printed}"
+        );
+    }
 }
 
 #[test]
