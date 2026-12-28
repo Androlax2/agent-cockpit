@@ -81,6 +81,10 @@ pub struct SessionView {
     /// sign-in it cannot keep (#968).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_needed: Option<String>,
+    /// In a reply about this one session: that it keeps its first launch's sandbox mode, which
+    /// is not its project's any more (#1520).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_sandbox: Option<String>,
     /// Its latest quota stop and what became of it (#158). Boxed: most sessions have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_stop: Option<Box<QuotaStopView>>,

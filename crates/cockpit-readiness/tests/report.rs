@@ -1,6 +1,7 @@
 //! The readiness report through `cockpit_readiness::assess` (#50, report 09): one status per
 //! requirement, and a next action for every requirement that is not available.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -36,6 +37,9 @@ fn ready_host() -> HostFacts {
         tmux: Ok("3.6".to_owned()),
         // The product default (#833): agents run in the native sandbox (#829).
         sandbox_setting: AgentSandbox::Required,
+        project_sandbox: BTreeMap::new(),
+        registered_projects: vec!["app".to_owned()],
+        kept_unsandboxed: BTreeMap::new(),
         sandbox_backend: Ok(NATIVE_BACKEND.to_owned()),
         shared_desktop_refusal: None,
         providers: vec![ProviderFacts {
@@ -184,6 +188,9 @@ fn every_requirement_that_is_not_available_names_its_next_action() {
         platform: Platform::Unsupported("freebsd".to_owned()),
         tmux: Err("no tmux".to_owned()),
         sandbox_setting: AgentSandbox::Required,
+        project_sandbox: BTreeMap::new(),
+        registered_projects: Vec::new(),
+        kept_unsandboxed: BTreeMap::new(),
         sandbox_backend: Err(NO_BUBBLEWRAP.to_owned()),
         shared_desktop_refusal: None,
         providers: vec![ProviderFacts {
@@ -565,7 +572,7 @@ fn a_sandbox_setting_the_daemon_has_not_read_blocks_naming_what_still_applies() 
             "off",
             AgentSandbox::Required,
             &native,
-            format!("every agent still runs in {NATIVE_BACKEND}"),
+            format!("every new session still runs in {NATIVE_BACKEND}"),
         ),
         (
             "off",

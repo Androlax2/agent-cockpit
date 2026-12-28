@@ -67,6 +67,7 @@ Use the same profile for every command. To keep a preview's state apart from an 
 
    The sandbox refuses every launch under `shared` while your desktop session is imported, so the two go together.
    If the daemon is already running, run `torlek config reload` after a change to `[agents]`. Until then it keeps the `agents.sandbox` it last read, and `torlek doctor` blocks on its `sandbox` line, naming both values.
+   One project can have its own mode: see Sandbox mode under [Configuration and state](#configuration-and-state).
 
 2. Sign in to a provider. Run `torlek provider list` to see the installed names, then `torlek init` and follow its sign-in instruction in your terminal. A sign-in marked `unknown` needs the manual check `init` names.
    A local sign-in check does not prove your account has model access or remaining quota.
@@ -534,6 +535,27 @@ Named profiles replace the `torlek` directory component with `torlek-NAME` (for 
 Use the paths printed by your binary; keep private state and provider credentials out of Git and support messages.
 
 ### Sandbox mode
+
+`agents.sandbox` in your own configuration file is the mode of every project: `"required"`, the default, or `"off"`. To give one project another mode, name it under `[agents.project_sandbox]`, as `torlek project list` shows it:
+
+```toml
+[agents]
+sandbox = "off"
+
+[agents.project_sandbox]
+agent-cockpit = "required"
+```
+
+`torlek config reload` applies both. A project's own `.torlek/config.toml` cannot set either. Wherever this guide says `agents.sandbox`, a project named here follows its own line instead: its new sessions, parallel clones, checks and credentials.
+`torlek doctor` shows the default and one `sandbox of PROJECT` line per exception; a name that is no registered project blocks there. `torlek doctor --project DIR` and `torlek sandbox show DIR` show that project's mode.
+
+A session keeps the mode of its first launch, whatever you change later: a wake, resume, restart or restore launches it as it first ran. When that is not its project's mode any more, `torlek session show ID` prints a `sandbox: kept ...` line, the daemon logs it at each launch, and `torlek doctor` names every open session kept unsandboxed. To move the work to the new mode, start a new session.
+A session Torlek has no recorded mode for is refused; start a new one. This can happen once, at an upgrade: an open session last launched by a Torlek too old to record the mode goes to `failed` when the new daemon starts, under `"off"` too.
+
+A sandboxed session that may start sessions cannot start one in a project whose agents run unsandboxed: the start is refused before you are asked, and names the setting. Start that session yourself with `torlek session new`.
+It can still message an unsandboxed session, and wake it, when you gave it `message-sessions` over that session. Sessions that share a checkout also share its files, `.claude/` and `.mcp.json` included, so an unsandboxed one may run what a sandboxed one wrote there, with your rights. A message or a daemon restart is enough to launch it again, without you. After you turn a project to `"required"`, end the sessions `torlek doctor` names as kept unsandboxed.
+
+`agents.desktop_session` stays one setting for all projects. The sandbox refuses every launch under `"shared"` while your desktop session is imported, so one project with `"required"` means `"withheld"` for all.
 
 `sandbox = "required"` under `[agents]` is the default: every agent launch runs in Torlek's native sandbox. Where this host has no sandbox, every launch is refused, naming what is missing; it never runs an agent unsandboxed.
 

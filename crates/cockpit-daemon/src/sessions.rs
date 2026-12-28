@@ -75,7 +75,7 @@ pub(crate) fn route(command: Command, sessions: Arc<Sessions>) -> Route {
                 .as_ref()
                 .is_some_and(|launch| launch.account.is_some());
             if !runs_on_account {
-                view.sign_in_needed = sign_in_needed(&sessions, started.provider.as_str()).await;
+                view.sign_in_needed = sign_in_needed(&sessions, &started).await;
             }
             Ok(Reply::Session {
                 session: Box::new(view),
@@ -314,32 +314,53 @@ pub(crate) fn reload_config(
                     }),
                 })
             })?;
-            let applied = crate::owner_session_settings(&config);
-            let before = sessions.apply_owner_settings(applied);
+            let applied = config.session_settings();
+            let before = sessions.apply_owner_settings(applied.clone());
             tracing::info!(
                 ?before,
                 ?applied,
                 "the owner's session settings were reloaded"
             );
-            if before.sandbox != applied.sandbox {
-                crate::serve::log_sandbox_setting(
-                    &config.agents_sandbox,
-                    sessions.sandbox().backend(),
-                );
+            if (before.sandbox, &before.project_sandbox)
+                != (applied.sandbox, &applied.project_sandbox)
+            {
+                crate::serve::log_sandbox_settings(&config, sessions.sandbox().backend());
             }
-            let settings = applied
-                .rendered()
-                .into_iter()
-                .zip(before.rendered())
-                .map(|((key, value), (_, before))| AppliedSettingView {
-                    key: key.to_owned(),
-                    value,
-                    before,
-                })
-                .collect();
-            Ok(Reply::ConfigReloaded { settings })
+            Ok(Reply::ConfigReloaded {
+                settings: applied_settings(&before, &applied),
+            })
         }),
     }
+}
+
+/// Every setting either holds, with its value before and after: a project's exception may be
+/// in one alone (#1520).
+fn applied_settings(
+    before: &cockpit_config::SessionSettings,
+    applied: &cockpit_config::SessionSettings,
+) -> Vec<AppliedSettingView> {
+    let unset = || cockpit_config::UNSET.to_owned();
+    let mut replaced: std::collections::BTreeMap<String, String> =
+        before.rendered().into_iter().collect();
+    let mut settings: Vec<AppliedSettingView> = applied
+        .rendered()
+        .into_iter()
+        .map(|(key, value)| AppliedSettingView {
+            before: replaced.remove(&key).unwrap_or_else(unset),
+            key,
+            value,
+        })
+        .collect();
+    settings.extend(
+        replaced
+            .into_iter()
+            .map(|(key, before)| AppliedSettingView {
+                key,
+                value: unset(),
+                before,
+            }),
+    );
+    settings
 }
 
 /// The job for an operation on the one session `session` names.
@@ -510,6 +531,7 @@ fn error_code(error: &Error) -> ErrorCode {
         | Error::Provider(_)
         | Error::TmuxUnavailable { .. }
         | Error::Sandbox(_)
+        | Error::StartLeavesSandbox { .. }
         | Error::GithubToken { .. }
         | Error::ProviderCredential { .. }
         | Error::AccountUnavailable { .. }
@@ -651,7 +673,11 @@ fn log_tick(report: &cockpit_sessions::TickReport) {
 
 pub(crate) async fn session_reply(sessions: &Sessions, session: &Session) -> Answer {
     let inputs = card_inputs(sessions).await?;
-    reply(sessions, session, &inputs).await
+    let mut view = current_view(sessions, session, &inputs).await?;
+    view.kept_sandbox = sessions.kept_sandbox(session).await?;
+    Ok(Reply::Session {
+        session: Box::new(view),
+    })
 }
 
 async fn reply(sessions: &Sessions, session: &Session, inputs: &CardInputs) -> Answer {
@@ -739,6 +765,7 @@ fn session_view(
         inbound_message: inputs.coordination.inbound_message_of(session.id.as_str()),
         compaction_threshold: session.compaction_threshold.clone(),
         sign_in_needed: None,
+        kept_sandbox: None,
         quota_stop: inputs
             .quota_stops
             .get(session.id.as_str())
@@ -774,10 +801,22 @@ fn quota_stop_view(stop: &cockpit_sessions::QuotaStop) -> QuotaStopView {
 /// credential beside its login would refuse the launch, and the `passed over:` line already
 /// names its grant. `None` when the launch found one, agents run unsandboxed or the state
 /// cannot be read.
-async fn sign_in_needed(sessions: &Sessions, provider: &str) -> Option<String> {
+async fn sign_in_needed(sessions: &Sessions, started: &Session) -> Option<String> {
     use cockpit_config::{AccountLoginState, ProviderCredentialState};
 
+    let provider = started.provider.as_str();
     // The session already started: a failed hint must not turn it into an error reply.
+    match sessions.sandbox_evidence(&started.id).await {
+        Ok(Some(cockpit_sandbox::Evidence {
+            enforcement: cockpit_sandbox::Enforcement::Sandboxed { .. },
+            ..
+        })) => {}
+        Ok(_) => return None,
+        Err(error) => {
+            tracing::warn!(session = %started.id, %error, "the sandboxed sign-in hint is not shown");
+            return None;
+        }
+    }
     let accounts = match sessions.sandbox_credential_state(provider).await {
         Ok(accounts) => accounts,
         Err(error) => {

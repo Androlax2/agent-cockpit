@@ -103,6 +103,7 @@ fn view(id: &str, state: SessionStateView) -> SessionView {
         inbound_message: None,
         compaction_threshold: None,
         sign_in_needed: None,
+        kept_sandbox: None,
         quota_stop: None,
     }
 }
@@ -822,6 +823,7 @@ async fn session_list_marks_a_finished_session_in_its_work_column() {
                     inbound_message: None,
                     compaction_threshold: None,
                     sign_in_needed: None,
+                    kept_sandbox: None,
                     quota_stop: None,
                     ..view("s000000000001", SessionStateView::Running)
                 },

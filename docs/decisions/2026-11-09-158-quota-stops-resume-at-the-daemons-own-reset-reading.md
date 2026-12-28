@@ -33,4 +33,10 @@ for a move that a refusal, such as a changed sandbox setting (#969), will keep r
 periodic pass still tries the move. A failure past the refusal is not handed over: a passing
 error is retried, and a failed launch fails the session, which shows it. The issue's scope asks
 for it (item 2); the coordinator chose it over leaving the stop to the overdue hand-over.
-Evidence: `cockpit-daemon` `sandbox::a_quota_stop_whose_account_move_is_refused_asks_the_owner_at_once`.
+
+## Revisited 2026-12-28 (#1520)
+
+A changed sandbox setting no longer refuses a move: the session keeps its first launch's mode,
+and one kept unsandboxed runs on no account, so its stop waits for the reset. What still
+refuses a move is a provider that cannot resume a conversation.
+Evidence: `cockpit-daemon` `sandbox::a_quota_stop_of_a_session_kept_unsandboxed_moves_it_to_no_account`.

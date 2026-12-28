@@ -241,3 +241,99 @@ fn config_show_prints_the_confined_runs_setting_with_its_source() {
         "{shown}"
     );
 }
+
+/// #1520: the owner sets a mode per project, beside the default every other project keeps.
+#[test]
+fn the_owner_file_sets_one_projects_sandbox_beside_the_default() {
+    let home = TempDir::new().unwrap();
+    write_user_config(
+        home.path(),
+        "[agents]\nsandbox = \"off\"\n[agents.project_sandbox]\nagent-cockpit = \"required\"\n",
+    );
+
+    let config = load(home.path(), None).unwrap();
+
+    let settings = config.session_settings();
+    assert_eq!(settings.sandbox_of("agent-cockpit"), AgentSandbox::Required);
+    assert_eq!(settings.sandbox_of("other"), AgentSandbox::Off);
+    assert_eq!(
+        config.agents_project_sandbox["agent-cockpit"].source,
+        Source::UserFile {
+            path: config.user_file.path.clone(),
+            line: 4
+        }
+    );
+}
+
+#[test]
+fn an_unknown_project_sandbox_value_is_an_error_with_its_line() {
+    let home = TempDir::new().unwrap();
+    write_user_config(
+        home.path(),
+        "[agents.project_sandbox]\nagent-cockpit = \"on\"\n",
+    );
+
+    let error = load(home.path(), None).unwrap_err();
+
+    assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+    assert!(error.to_string().contains("line 2"), "{error}");
+}
+
+/// A name no project can have would never apply.
+#[test]
+fn a_project_sandbox_key_that_is_no_project_name_is_an_error_with_its_line() {
+    let home = TempDir::new().unwrap();
+    write_user_config(
+        home.path(),
+        "[agents.project_sandbox]\n\"my app\" = \"required\"\n",
+    );
+
+    let error = load(home.path(), None).unwrap_err();
+
+    assert!(
+        matches!(&error, ConfigError::Invalid { key, source: Source::UserFile { line: 2, .. }, .. }
+            if key == "agents.project_sandbox.my app"),
+        "{error}"
+    );
+}
+
+/// #1520: the project's file is written by whoever writes the project, agents included.
+#[test]
+fn a_project_file_cannot_set_a_projects_sandbox() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    fs::create_dir_all(project.path().join(".torlek")).unwrap();
+    fs::write(
+        project.path().join(".torlek/config.toml"),
+        "[agents.project_sandbox]\nagent-cockpit = \"off\"\n",
+    )
+    .unwrap();
+
+    let error = load(home.path(), Some(project.path())).unwrap_err();
+
+    assert!(
+        matches!(error, ConfigError::OwnerOnly { key: "agents", .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn config_show_prints_each_projects_sandbox_after_the_default() {
+    let home = TempDir::new().unwrap();
+    write_user_config(
+        home.path(),
+        "[agents.project_sandbox]\nagent-cockpit = \"off\"\n",
+    );
+
+    let config = load(home.path(), None).unwrap();
+    let shown = cockpit_config::render(&config);
+
+    assert!(
+        shown.contains(&format!(
+            "agents.sandbox = \"required\"  # product default\n\
+             agents.project_sandbox.agent-cockpit = \"off\"  # user config {}:2\n",
+            config.user_file.path.display()
+        )),
+        "{shown}"
+    );
+}

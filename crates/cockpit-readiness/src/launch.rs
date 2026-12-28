@@ -12,8 +12,9 @@ use crate::{Requirement, Status};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchFacts {
     pub provider: String,
-    /// The owner's `agents.sandbox` the daemon applies now.
+    /// The project's sandbox mode the daemon applies now, and the owner's key that sets it.
     pub setting: AgentSandbox,
+    pub setting_key: String,
     pub desktop: DesktopSession,
     /// The program the provider's adapter starts, or why it refused to build the command.
     pub command: Result<PathBuf, String>,
@@ -82,7 +83,7 @@ pub fn launch_gates(facts: &LaunchFacts) -> Vec<Requirement> {
     let is_sandboxed = facts.setting == AgentSandbox::Required;
     let mut gates = vec![
         command(facts),
-        backend(facts.setting, &facts.backend),
+        backend(facts.setting, &facts.setting_key, &facts.backend),
         desktop(
             is_sandboxed,
             facts.desktop,
@@ -213,12 +214,12 @@ fn command(facts: &LaunchFacts) -> Requirement {
     }
 }
 
-fn backend(setting: AgentSandbox, backend: &Result<String, String>) -> Requirement {
+fn backend(setting: AgentSandbox, key: &str, backend: &Result<String, String>) -> Requirement {
     match (setting, backend) {
         (AgentSandbox::Off, _) => Requirement::available(
             "launch backend",
             format!(
-                "none: agents.sandbox = \"off\", so the agent runs UNSANDBOXED; {}",
+                "none: {key} = \"off\", so the agent runs UNSANDBOXED; {}",
                 cockpit_config::UNSANDBOXED_RISK
             ),
         ),
@@ -227,9 +228,11 @@ fn backend(setting: AgentSandbox, backend: &Result<String, String>) -> Requireme
             "launch backend",
             Status::MissingPrerequisite,
             format!("refused: no sandbox backend on this host: {reason}"),
-            "fix what the detail names and restart the daemon; to run agents unsandboxed, with \
-             your rights, set agents.sandbox = \"off\" in the owner config and run `torlek \
-             config reload`",
+            format!(
+                "fix what the detail names and restart the daemon; to run agents unsandboxed, \
+                 with your rights, set {key} = \"off\" in the owner config and run `torlek \
+                 config reload`"
+            ),
         ),
     }
 }

@@ -596,6 +596,7 @@ impl Default for Settings {
                 // `agents.desktop_session`'s and `agents.sandbox`'s product defaults (#833).
                 desktop_session: crate::DesktopSession::Withheld,
                 sandbox: cockpit_config::AgentSandbox::Required,
+                project_sandbox: std::collections::BTreeMap::new(),
             },
             stop: Escalation {
                 grace: Duration::from_secs(5),

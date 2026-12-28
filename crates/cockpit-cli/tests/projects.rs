@@ -1334,6 +1334,32 @@ fn project_add_under_an_unsandboxed_setting_offers_no_github_grant() {
     assert!(!stderr.contains("network grant"), "{stderr}");
 }
 
+/// #1520: the offer follows the added project's own mode, not the default.
+#[test]
+fn project_add_offers_the_github_grant_by_the_projects_own_sandbox_mode() {
+    for (own_mode, is_offered) in [("required", true), ("off", false)] {
+        let home = TestHome::new();
+        if is_offered {
+            home.allow_unsandboxed();
+        } else {
+            home.require_sandbox();
+        }
+        home.set_project_sandbox("app", own_mode);
+        let _daemon = home.start();
+        let root = home.project("app");
+
+        let added = home.cockpit(&["project", "add", root.to_str().unwrap()]);
+
+        assert!(added.status.success(), "{added:?}");
+        let printed = String::from_utf8(added.stderr).unwrap();
+        assert_eq!(
+            printed.contains("network grant app github.com"),
+            is_offered,
+            "{own_mode}: {printed}"
+        );
+    }
+}
+
 #[test]
 fn network_grant_gives_the_project_github_without_a_request_once() {
     let home = TestHome::new();

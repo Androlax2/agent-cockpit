@@ -310,8 +310,7 @@ fn steps(facts: &Facts) -> Vec<Step> {
     } else {
         sign_in_step(&daemon.requirements, &available)
     };
-    let offered_grants = crate::network::may_be_sandboxed(&facts.config).then_some(&daemon.grants);
-    let project = project_step(&daemon.projects, offered_grants);
+    let project = project_step(&daemon.projects, &daemon.grants, &facts.config);
     let session = session_step(daemon, &available, readiness.state == State::Done);
     vec![readiness, sandbox, provider, sign_in, project, session]
 }
@@ -408,6 +407,13 @@ fn sandbox_step(config: &Result<EffectiveConfig, String>) -> Step {
             config.agents_desktop_session.value.as_str()
         ),
     ];
+    for (project, mode) in &config.agents_project_sandbox {
+        lines.push(format!(
+            "{project}: its own mode, agents.project_sandbox.{project} = \"{}\" ({})",
+            mode.value.as_str(),
+            mode.source
+        ));
+    }
     lines.push(match setting.value {
         AgentSandbox::Required => format!(
             "the sandbox is on ({}): the readiness step's `sandbox` line says whether this \
@@ -557,9 +563,13 @@ fn sign_in_step(requirements: &[RequirementView], available: &[&str]) -> Step {
 }
 
 /// Done once a project is registered. Each project without the github.com grant gets the
-/// offer as a line, not a step to do (#1256): declining it keeps the setup complete. `grants`
-/// is `None` when no session is sandboxed, so no grant is offered.
-fn project_step(projects: &[ProjectView], grants: Option<&Vec<NetworkGrantView>>) -> Step {
+/// offer as a line, not a step to do (#1256): declining it keeps the setup complete. A project
+/// whose sessions are not sandboxed gets none.
+fn project_step(
+    projects: &[ProjectView],
+    grants: &[NetworkGrantView],
+    config: &Result<EffectiveConfig, String>,
+) -> Step {
     if projects.is_empty() {
         return Step {
             title: PROJECT,
@@ -574,7 +584,7 @@ fn project_step(projects: &[ProjectView], grants: Option<&Vec<NetworkGrantView>>
     let mut lines = Vec::new();
     for project in projects {
         lines.push(format!("{} ({})", project.name, project.root));
-        if let Some(grants) = grants
+        if crate::network::may_be_sandboxed(config, &project.name)
             && !crate::network::holds_github_grant(grants, &project.name)
         {
             lines.push(crate::network::github_grant_offer(&project.name));

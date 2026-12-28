@@ -320,6 +320,9 @@ pub fn run(command: Command) -> ExitCode {
         }
         Reply::Session { session } if is_show => {
             out!("{}", session_line(session));
+            if let Some(kept) = &session.kept_sandbox {
+                out!("sandbox: {kept}\n");
+            }
             out!("{}", choice_lines(session));
             out!("{}", passed_over_lines(session));
             out!("{}", harness_trust_lines(session));

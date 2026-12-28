@@ -44,6 +44,14 @@ pub enum Error {
     NotInProject {
         dir: PathBuf,
     },
+    /// A sandboxed session asked for a session in a project whose agents run unsandboxed
+    /// (#1520): a prompt it writes would run with the owner's rights. `key` is the setting
+    /// that says so.
+    StartLeavesSandbox {
+        asker: SessionId,
+        project: String,
+        key: String,
+    },
     /// The operation needs another state; `operation` names it for the owner.
     WrongState {
         session: SessionId,
@@ -228,6 +236,16 @@ impl fmt::Display for Error {
                 formatter,
                 "{} is in no registered project; register it with `torlek project add`",
                 dir.display()
+            ),
+            Error::StartLeavesSandbox {
+                asker,
+                project,
+                key,
+            } => write!(
+                formatter,
+                "session {asker} runs sandboxed, so it may not start a session in project \
+                 {project}, whose agents run unsandboxed ({key} = \"off\"); the owner starts one \
+                 there with `torlek session new`"
             ),
             Error::WrongState {
                 session,

@@ -390,7 +390,7 @@ pub(crate) async fn source(git: &cockpit_projects::Git, checkout: &Path) -> Resu
     })
 }
 
-/// Starts `check` in `target` where the owner's `agents.sandbox` places it (#352) and answers
+/// Starts `check` in `target` where its project's sandbox mode places it (#352) and answers
 /// with its run; the receipt is recorded when it ends. A check placed nowhere is recorded
 /// `unavailable` at once, with no process started.
 async fn run(context: &Context, target: Target, check: &str) -> Answer {
@@ -399,10 +399,10 @@ async fn run(context: &Context, target: Target, check: &str) -> Answer {
     let definition = definition(&check);
     definition.validate()?;
     let start_dir = target.path.join(&definition.working_directory);
-    let placement = environment::placement(
-        context.sessions.owner_settings().sandbox,
-        &definition.environment,
-    );
+    let owner = context.sessions.owner_settings();
+    let setting_key = owner.sandbox_key_of(&target.project);
+    let placement =
+        environment::placement(owner.sandbox_of(&target.project), &definition.environment);
     let sandboxed = match placement {
         environment::Placement::Sandbox => {
             Some(sandbox_inputs(context, &target, &start_dir).await?)
@@ -465,7 +465,7 @@ async fn run(context: &Context, target: Target, check: &str) -> Answer {
     let run_id = format!("execution-{}-{}", context.database.epoch(), execution.0);
     // Prepared under the writer, since its folders are named for the run; it writes nothing.
     let launch = match (placement, sandboxed, docker) {
-        (environment::Placement::Unavailable(unplaced), ..) => Err(unplaced.reason.to_owned()),
+        (environment::Placement::Unavailable(unplaced), ..) => Err(unplaced.reason(&setting_key)),
         (environment::Placement::Sandbox, Some(inputs), _) => {
             sandboxed_launch(context, &run_id, &definition, &target, start_dir, inputs)
         }
@@ -475,9 +475,13 @@ async fn run(context: &Context, target: Target, check: &str) -> Answer {
         (environment::Placement::Sandbox | environment::Placement::Docker, ..) => {
             unreachable!("a sandboxed placement read its inputs")
         }
-        (environment::Placement::Host, ..) => {
-            Ok(host_launch(context, &definition, start_dir, &git_config))
-        }
+        (environment::Placement::Host, ..) => Ok(host_launch(
+            context,
+            &definition,
+            start_dir,
+            &git_config,
+            environment::host_isolation(&setting_key),
+        )),
     };
     cockpit_processes::attribute_output(
         &write,
@@ -632,6 +636,7 @@ fn host_launch(
     definition: &CheckDefinition,
     start_dir: PathBuf,
     git_config: &[String],
+    isolation: String,
 ) -> CheckLaunch {
     CheckLaunch {
         spec: LaunchSpec {
@@ -644,10 +649,8 @@ fn host_launch(
             environment: context.run_settings.run_environment(git_config),
             terminal: None,
         },
-        ran: environment::ran_on_host(),
-        enforcement: cockpit_sandbox::Enforcement::Unsandboxed {
-            reason: environment::HOST_ISOLATION.to_owned(),
-        },
+        ran: environment::ran_on_host(isolation.clone()),
+        enforcement: cockpit_sandbox::Enforcement::Unsandboxed { reason: isolation },
         staged: None,
         folder: None,
         docker_config: None,
@@ -1249,13 +1252,15 @@ async fn gate(context: &Context, target: Target, refusal: Option<RunRefusal>) ->
         .await
         .map_err(|error| internal(&error))??;
     // A check placed nowhere is not lifted by running it again: its next action says what is.
-    let setting = context.sessions.owner_settings().sandbox;
-    let unplaced: Vec<(&str, environment::Unplaced)> = checks
+    let owner = context.sessions.owner_settings();
+    let setting = owner.sandbox_of(&target.project);
+    let setting_key = owner.sandbox_key_of(&target.project);
+    let unplaced: Vec<(&str, String)> = checks
         .iter()
         .filter_map(
             |check| match environment::placement(setting, &check.environment) {
                 environment::Placement::Unavailable(unplaced) => {
-                    Some((check.name.as_str(), unplaced))
+                    Some((check.name.as_str(), unplaced.next_action(&setting_key)))
                 }
                 environment::Placement::Host
                 | environment::Placement::Sandbox
@@ -1373,7 +1378,7 @@ fn gate_view(
     source: &Source,
     report: &GateReport,
     refusal: Option<RunRefusal>,
-    unplaced: &[(&str, environment::Unplaced)],
+    unplaced: &[(&str, String)],
 ) -> GateView {
     GateView {
         project: target.project.clone(),
@@ -1398,7 +1403,7 @@ fn gate_view(
                         unplaced
                             .iter()
                             .find(|(name, _)| *name == check.name)
-                            .map_or(action, |(_, unplaced)| unplaced.next_action.to_owned())
+                            .map_or(action, |(_, next_action)| next_action.clone())
                     })
                     .map(|action| match refusal {
                         Some(refusal) => refusal.before(&action),

@@ -175,7 +175,7 @@ pub struct Wiring {
 /// everything else keeps the product's values.
 pub fn session_settings(config: &cockpit_config::EffectiveConfig) -> cockpit_sessions::Settings {
     cockpit_sessions::Settings {
-        owner: owner_session_settings(config),
+        owner: config.session_settings(),
         agentless_after: Duration::from_secs(
             u64::from(config.memory.agentless_session_minutes.value) * 60,
         ),
@@ -191,18 +191,6 @@ fn project_shares(quota: Option<&QuotaPolling>) -> std::collections::BTreeMap<St
     quota
         .map(|polling| polling.project_shares.clone())
         .unwrap_or_default()
-}
-
-/// The owner's settings a running daemon holds until `config reload` (#354).
-fn owner_session_settings(
-    config: &cockpit_config::EffectiveConfig,
-) -> cockpit_config::SessionSettings {
-    cockpit_config::SessionSettings {
-        idle_sleep_after: config.idle_sleep_after.value,
-        asleep_expiry: config.asleep_expiry.value,
-        desktop_session: config.agents_desktop_session.value,
-        sandbox: config.agents_sandbox.value,
-    }
 }
 
 /// The capabilities a started daemon serves, for the [`Handler`] its caller builds.

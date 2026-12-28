@@ -883,6 +883,14 @@ async fn start(
                 return Err(not_granted(&write, &coordinator, &refusal).await);
             }
         };
+    // Before the owner is asked: a yes could not start it (#1520).
+    if let Some(project) = &project {
+        let asker = SessionId::parse(coordinator.as_str())?;
+        context
+            .sessions
+            .new_session_sandbox(&write, &project.name, Some(&asker))
+            .await?;
+    }
     let mut audit = Audit {
         actor: coordinator.clone(),
         permission: Permission::StartSessions,

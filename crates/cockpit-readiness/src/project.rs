@@ -34,7 +34,7 @@ pub(crate) fn requirements(
             .map(|checkout| trust(config, checkout)),
     );
     requirements.push(preset(config, &project.presets, host));
-    requirements.extend(execution_environment(config, host));
+    requirements.extend(execution_environment(config, host, project));
     requirements.extend(needs(config, project));
     requirements.extend(checks(config, &project.dir));
     if let Some(docker) = &project.docker {
@@ -235,23 +235,29 @@ fn reports_all(found: &ProviderFound, capabilities: &[String]) -> bool {
 }
 
 /// Docker's own requirement carries a project that expects Docker.
-fn execution_environment(config: &EffectiveConfig, host: &HostFacts) -> Option<Requirement> {
+fn execution_environment(
+    config: &EffectiveConfig,
+    host: &HostFacts,
+    project: &ProjectFacts,
+) -> Option<Requirement> {
     let expected = config.execution_environment.value?;
     let source = &config.execution_environment.source;
     let name = "execution environment";
     let owner_file = config.user_file.path.display();
+    let mode = host.sandbox_mode(Some(config), project.registered_name());
+    let key = &mode.key;
     if expected != ExecutionEnvironment::Docker
-        && config.agents_sandbox.value != host.sandbox_setting
+        && let Some(written) = mode.unapplied
     {
         // The arms below would advise writing what the owner's file already says (#963).
         return Some(Requirement::needs(
             name,
             Status::Unknown,
             format!(
-                "the project expects {} ({source}); what it meets depends on agents.sandbox = \
+                "the project expects {} ({source}); what it meets depends on {key} = \
                  \"{}\", which the running daemon has not read",
                 expected.as_str(),
-                config.agents_sandbox.value.as_str()
+                written.value.as_str()
             ),
             "apply the owner config as the `sandbox` line says, then run `torlek doctor` again",
         ));
@@ -263,7 +269,7 @@ fn execution_environment(config: &EffectiveConfig, host: &HostFacts) -> Option<R
         Some(refusal),
     ) = (
         expected,
-        host.sandbox_setting,
+        mode.applied,
         &host.sandbox_backend,
         &host.shared_desktop_refusal,
     ) {
@@ -271,13 +277,13 @@ fn execution_environment(config: &EffectiveConfig, host: &HostFacts) -> Option<R
             name,
             Status::MissingPrerequisite,
             format!(
-                "the project expects {} ({source}); {refusal}; agents.sandbox = \"required\" refuses every launch",
+                "the project expects {} ({source}); {refusal}; {key} = \"required\" refuses every launch",
                 expected.as_str()
             ),
             "set agents.desktop_session = \"withheld\" in the owner config and run `torlek config reload`",
         ));
     }
-    let requirement = match (expected, host.sandbox_setting) {
+    let requirement = match (expected, mode.applied) {
         (ExecutionEnvironment::Docker, _) => return None,
         (ExecutionEnvironment::Native, AgentSandbox::Off) => {
             Requirement::available(name, "native: the owner runs agents unsandboxed")
@@ -291,10 +297,10 @@ fn execution_environment(config: &EffectiveConfig, host: &HostFacts) -> Option<R
                 name,
                 Status::MissingPrerequisite,
                 format!(
-                    "the project expects native work ({source}); agents.sandbox = \"required\" refuses every launch: {reason}"
+                    "the project expects native work ({source}); {key} = \"required\" refuses every launch: {reason}"
                 ),
                 format!(
-                    "fix what the detail names and restart the daemon, or, if you accept unsandboxed agents everywhere, set agents.sandbox = \"off\" in {owner_file}"
+                    "fix what the detail names and restart the daemon, or, if you accept unsandboxed agents, set {key} = \"off\" in {owner_file}"
                 ),
             ),
         },
@@ -310,7 +316,7 @@ fn execution_environment(config: &EffectiveConfig, host: &HostFacts) -> Option<R
                     "the project expects the sandbox ({source}), and this host has none: {reason}"
                 ),
                 format!(
-                    "fix what the detail names and restart the daemon, or set agents.sandbox = \"off\" in {owner_file} to run its agents unsandboxed"
+                    "fix what the detail names and restart the daemon, or set {key} = \"off\" in {owner_file} to run its agents unsandboxed"
                 ),
             ),
         },
@@ -318,10 +324,10 @@ fn execution_environment(config: &EffectiveConfig, host: &HostFacts) -> Option<R
             name,
             Status::NeedsAuthorization,
             format!(
-                "the project expects the sandbox ({source}); agents run unsandboxed: agents.sandbox = \"off\""
+                "the project expects the sandbox ({source}); agents run unsandboxed: {key} = \"off\""
             ),
             format!(
-                "set agents.sandbox = \"required\" in {owner_file} to run its agents in Torlek's sandbox, or start them knowing they run unsandboxed"
+                "set {key} = \"required\" in {owner_file} to run its agents in Torlek's sandbox, or start them knowing they run unsandboxed"
             ),
         ),
     };

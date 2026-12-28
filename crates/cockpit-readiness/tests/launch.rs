@@ -15,6 +15,7 @@ fn passing(provider: &str) -> LaunchFacts {
     LaunchFacts {
         provider: provider.to_owned(),
         setting: AgentSandbox::Required,
+        setting_key: "agents.sandbox".to_owned(),
         desktop: DesktopSession::Withheld,
         command: Ok(PathBuf::from(format!("/usr/bin/{provider}"))),
         backend: Ok("torlek-sandbox with bubblewrap 0.13.1".to_owned()),

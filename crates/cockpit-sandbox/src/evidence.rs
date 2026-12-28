@@ -184,7 +184,8 @@ pub async fn record(
 }
 
 /// Whether `session`'s first recorded launch ran sandboxed; `None` when it has none. Its
-/// provider keeps the conversation in the home that launch had (#969).
+/// provider keeps the conversation in the home that launch had (#969), so every later launch
+/// runs the same way (#1520). Only the recorded word `unsandboxed` reads as unsandboxed.
 #[cfg(feature = "persistence")]
 pub async fn first_launch_was_sandboxed(
     connection: &Connection,
@@ -201,7 +202,7 @@ pub async fn first_launch_was_sandboxed(
         return Ok(None);
     };
     let enforcement: String = row.get(0)?;
-    Ok(Some(enforcement == "sandboxed"))
+    Ok(Some(enforcement != "unsandboxed"))
 }
 
 /// The evidence of `session`'s latest recorded launch, if it has one.
