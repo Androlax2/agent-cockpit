@@ -524,6 +524,11 @@ async fn host_facts(context: &Context) -> Result<HostFacts, String> {
         .map(|project| project.name.to_string())
         .collect();
     drop(read);
+    let kept_unsandboxed = context
+        .sessions
+        .kept_unsandboxed()
+        .await
+        .map_err(|error| error.to_string())?;
     let owner = context.sessions.owner_settings();
     Ok(HostFacts {
         platform: platform(context.sandbox.platform()),
@@ -531,6 +536,7 @@ async fn host_facts(context: &Context) -> Result<HostFacts, String> {
         sandbox_setting: owner.sandbox,
         project_sandbox: owner.project_sandbox,
         registered_projects,
+        kept_unsandboxed,
         sandbox_backend: match context.sandbox.backend() {
             cockpit_sandbox::Backend::Native(native) => Ok(native.describe()),
             cockpit_sandbox::Backend::Missing { reason } => Err(reason.clone()),

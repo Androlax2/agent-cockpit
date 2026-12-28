@@ -89,7 +89,7 @@ pub(crate) fn sandboxes(
 ) -> Vec<Requirement> {
     let mode_line = |name: String, project: Option<&str>| {
         let mode = host.sandbox_mode(config, project);
-        match mode.unapplied {
+        let mut requirement = match mode.unapplied {
             Some(written) => unapplied_sandbox(
                 name,
                 &mode.key,
@@ -104,7 +104,25 @@ pub(crate) fn sandboxes(
                 &host.sandbox_backend,
                 host.shared_desktop_refusal.as_deref(),
             ),
+        };
+        let kept: Vec<&str> = host
+            .kept_unsandboxed
+            .iter()
+            .filter(|(kept_in, _)| match project {
+                Some(project) => *kept_in == project,
+                // The default's line speaks for the projects without a line of their own.
+                None => !host.project_sandbox.contains_key(*kept_in),
+            })
+            .flat_map(|(_, sessions)| sessions.iter().map(String::as_str))
+            .collect();
+        if !kept.is_empty() {
+            requirement.detail.push_str(&format!(
+                "; kept UNSANDBOXED, with your rights, as their first launch ran: {}; end them \
+                 and start new sessions to sandbox that work",
+                kept.join(", ")
+            ));
         }
+        requirement
     };
     let mut requirements = vec![mode_line("sandbox".to_owned(), project)];
     let written = config.map(|config| &config.agents_project_sandbox);
@@ -158,7 +176,7 @@ fn sandbox(
         (AgentSandbox::Required, Ok(backend)) => Requirement::available(
             name,
             format!(
-                "sandboxed: every agent runs in {backend} and reaches the network only through \
+                "sandboxed: every new session runs in {backend} and reaches the network only through \
                  its own egress proxy; a host it may not reach is refused at once and you decide \
                  with `torlek network`"
             ),
@@ -208,7 +226,9 @@ fn unapplied_sandbox(
             "agents still run UNSANDBOXED; {}",
             cockpit_config::UNSANDBOXED_RISK
         ),
-        (AgentSandbox::Required, Ok(backend)) => format!("every agent still runs in {backend}"),
+        (AgentSandbox::Required, Ok(backend)) => {
+            format!("every new session still runs in {backend}")
+        }
         (AgentSandbox::Required, Err(reason)) => {
             format!("every agent launch is still refused: {reason}")
         }

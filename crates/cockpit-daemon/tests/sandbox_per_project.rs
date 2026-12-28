@@ -636,12 +636,12 @@ async fn doctor_shows_the_default_and_each_exception_and_a_projects_own_mode() {
     assert!(default.contains("agents run UNSANDBOXED"), "{default}");
     let (exception, _) = doctor_row(&everywhere, "sandbox of commanded");
     assert!(
-        exception.starts_with("available") && exception.contains("sandboxed: every agent"),
+        exception.starts_with("available") && exception.contains("sandboxed: every new session"),
         "{exception}"
     );
     let commanded = text(&commanded.stdout);
     let (mode, _) = doctor_row(&commanded, "sandbox");
-    assert!(mode.contains("sandboxed: every agent"), "{mode}");
+    assert!(mode.contains("sandboxed: every new session"), "{mode}");
     let app = text(&app.stdout);
     let (mode, _) = doctor_row(&app, "sandbox");
     assert!(mode.contains("agents run UNSANDBOXED"), "{mode}");
@@ -649,10 +649,40 @@ async fn doctor_shows_the_default_and_each_exception_and_a_projects_own_mode() {
 }
 
 /// A misspelled project would silently keep the default, so doctor blocks on it.
+/// The setting alone would tell the owner that nothing runs with their rights any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_names_the_sessions_kept_unsandboxed_on_their_projects_line() {
+    let launched = launched_under("").await;
+    let (home, client, id) = (&launched.home, &launched.client, &launched.session.id);
+    let before = owner(home, &["doctor"]).await;
+    reload(home, COMMANDED_REQUIRED).await;
+
+    let kept = owner(home, &["doctor"]).await;
+    session_operation(
+        client,
+        Command::SessionEnd {
+            session: id.clone(),
+        },
+    )
+    .await;
+    wait_for_state(client, id, |state| *state == SessionStateView::Ended).await;
+    let after = owner(home, &["doctor"]).await;
+
+    assert!(!before.contains("kept UNSANDBOXED"), "{before}");
+    let (default, _) = doctor_row(&kept, "sandbox");
+    assert!(!default.contains("kept UNSANDBOXED"), "{default}");
+    let (exception, _) = doctor_row(&kept, "sandbox of commanded");
+    assert!(
+        exception.contains("kept UNSANDBOXED") && exception.contains(id.as_str()),
+        "{exception}"
+    );
+    assert!(!after.contains("kept UNSANDBOXED"), "{after}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn doctor_names_a_project_sandbox_key_that_names_no_registered_project() {
     let home = Home::new();
-    home.write_owner_config("[agents.project_sandbox]\ncomanded = \"required\"\n");
+    home.write_owner_config("[agents.project_sandbox]\nelsewhere = \"required\"\n");
     let _daemon = home.start();
     let client = home.connect().await;
     home.project(&client, COMMANDED_PROJECT).await;
@@ -661,10 +691,10 @@ async fn doctor_names_a_project_sandbox_key_that_names_no_registered_project() {
 
     let report = text(&doctor.stdout);
     assert_eq!(doctor.status.code(), Some(1), "{report}");
-    let (row, next) = doctor_row(&report, "sandbox of comanded");
+    let (row, next) = doctor_row(&report, "sandbox of elsewhere");
     assert!(
         row.starts_with("missing-prerequisite")
-            && row.contains("agents.project_sandbox.comanded")
+            && row.contains("agents.project_sandbox.elsewhere")
             && row.contains("config.toml:2")
             && row.contains("no registered project"),
         "{row}"

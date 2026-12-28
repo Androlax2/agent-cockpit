@@ -314,6 +314,9 @@ pub struct HostFacts {
     pub project_sandbox: BTreeMap<String, AgentSandbox>,
     /// The name of every registered project: an exception for any other applies to nothing.
     pub registered_projects: Vec<String>,
+    /// The sessions, by project name, that are not ended and still run unsandboxed as their
+    /// first launch did, though the applied mode of their project is `required` (#1520).
+    pub kept_unsandboxed: BTreeMap<String, Vec<String>>,
     /// The native sandbox the daemon's start probed (#829): what launches under `required`
     /// run in, or why none can.
     pub sandbox_backend: Result<String, String>,

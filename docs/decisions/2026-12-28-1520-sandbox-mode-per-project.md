@@ -18,6 +18,10 @@ Issue #1520. Decided by Theo, 2026-12-28.
 - **A sandboxed session starts none where agents run unsandboxed.** The prompt it writes would
   run with the owner's rights. It is refused before the owner is asked, and again when an
   approved start is carried out; a session not known to run unsandboxed counts as sandboxed.
+- **Messages still cross.** A sandboxed session holding `message-sessions` may message, and so
+  wake, an unsandboxed one: the owner gave that grant and its scope, the text is labelled as
+  another session's, and it carries no authority. Refusing it would take away a grant in use,
+  which is the owner's to decide. The same holds for a checkout both kinds of session write.
 - **Rejected:** moving a session to its project's new mode at its next launch, since it would
   need the conversation copied across the sandbox's edge, which #969 rules out.
 

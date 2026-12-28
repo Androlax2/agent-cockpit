@@ -549,10 +549,11 @@ agent-cockpit = "required"
 `torlek config reload` applies both. A project's own `.torlek/config.toml` cannot set either. Wherever this guide says `agents.sandbox`, a project named here follows its own line instead: its new sessions, parallel clones, checks and credentials.
 `torlek doctor` shows the default and one `sandbox of PROJECT` line per exception; a name that is no registered project blocks there. `torlek doctor --project DIR` and `torlek sandbox show DIR` show that project's mode.
 
-A session keeps the mode of its first launch, whatever you change later: a wake, resume, restart or restore launches it as it first ran. When that is not its project's mode any more, `torlek session show ID` prints a `sandbox: kept ...` line, and the daemon logs it at each launch. To move the work to the new mode, start a new session.
+A session keeps the mode of its first launch, whatever you change later: a wake, resume, restart or restore launches it as it first ran. When that is not its project's mode any more, `torlek session show ID` prints a `sandbox: kept ...` line, the daemon logs it at each launch, and `torlek doctor` names every open session kept unsandboxed. To move the work to the new mode, start a new session.
 A session Torlek has no recorded mode for is refused; start a new one.
 
 A sandboxed session that may start sessions cannot start one in a project whose agents run unsandboxed: the start is refused before you are asked, and names the setting. Start that session yourself with `torlek session new`.
+It can still message an unsandboxed session, and wake it, when you gave it `message-sessions` over that session. Sessions that share a checkout also share its files, so an unsandboxed one may run what a sandboxed one wrote there.
 
 `agents.desktop_session` stays one setting for all projects. The sandbox refuses every launch under `"shared"` while your desktop session is imported, so one project with `"required"` means `"withheld"` for all.
 
