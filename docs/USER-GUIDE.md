@@ -67,7 +67,7 @@ Use the same profile for every command. To keep a preview's state apart from an 
 
    The sandbox refuses every launch under `shared` while your desktop session is imported, so the two go together.
    If the daemon is already running, run `torlek config reload` after a change to `[agents]`. Until then it keeps the `agents.sandbox` it last read, and `torlek doctor` blocks on its `sandbox` line, naming both values.
-   One project can have its own mode: see [Sandbox mode](USER-GUIDE.md#sandbox-mode).
+   One project can have its own mode: see Sandbox mode under [Configuration and state](#configuration-and-state).
 
 2. Sign in to a provider. Run `torlek provider list` to see the installed names, then `torlek init` and follow its sign-in instruction in your terminal. A sign-in marked `unknown` needs the manual check `init` names.
    A local sign-in check does not prove your account has model access or remaining quota.
