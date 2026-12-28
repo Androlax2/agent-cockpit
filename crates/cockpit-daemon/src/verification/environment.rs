@@ -1,4 +1,5 @@
-//! Where a declared check runs (#352), as the owner's `agents.sandbox` decides (#862, Q1).
+//! Where a declared check runs (#352), as the owner's sandbox mode for the project
+//! decides (#862, Q1; #1520).
 //! Under `"required"` a check runs through `torlek-sandbox`, still as an execution of the
 //! daemon's supervisor; one that declares `native` is recorded `unavailable` and never runs on
 //! the host. Under `"off"` a check of any environment but `docker` runs on the host as the
@@ -12,33 +13,50 @@ use std::path::{Path, PathBuf};
 use cockpit_config::{AgentSandbox, ExecutionEnvironment};
 use cockpit_verification::Ran;
 
-/// Where a check that runs nowhere stands: why, and what lifts it. Running it again does not.
+/// Why a check runs nowhere. Running it again does not lift it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Unplaced {
-    pub(super) reason: &'static str,
-    pub(super) next_action: &'static str,
+pub(super) enum Unplaced {
+    NativeUnderRequired,
+    DockerUnderOff,
+    UnknownEnvironment,
 }
 
-const NATIVE_UNDER_REQUIRED: Unplaced = Unplaced {
-    reason: "native checks run only with `agents.sandbox = \"off\"`",
-    next_action: "declare `environment = \"sandbox\"`, or set `agents.sandbox = \"off\"`",
-};
+impl Unplaced {
+    /// `key` is the owner's setting that placed the check: the project's own or the default.
+    pub(super) fn reason(self, key: &str) -> String {
+        match self {
+            Unplaced::NativeUnderRequired => {
+                format!("native checks run only with `{key} = \"off\"`")
+            }
+            Unplaced::DockerUnderOff => format!(
+                "docker checks run only with `{key} = \"required\"`: their Docker client \
+                 reaches the project's engine through the sandbox"
+            ),
+            Unplaced::UnknownEnvironment => {
+                "the check declares an environment Torlek does not know".to_owned()
+            }
+        }
+    }
 
-const DOCKER_UNDER_OFF: Unplaced = Unplaced {
-    reason: "docker checks run only with `agents.sandbox = \"required\"`: their Docker client \
-        reaches the project's engine through the sandbox",
-    next_action: "set `agents.sandbox = \"required\"`, or declare `environment = \"native\"`",
-};
+    pub(super) fn next_action(self, key: &str) -> String {
+        match self {
+            Unplaced::NativeUnderRequired => {
+                format!("declare `environment = \"sandbox\"`, or set `{key} = \"off\"`")
+            }
+            Unplaced::DockerUnderOff => {
+                format!("set `{key} = \"required\"`, or declare `environment = \"native\"`")
+            }
+            Unplaced::UnknownEnvironment => "declare `environment = \"sandbox\"`".to_owned(),
+        }
+    }
+}
 
-const UNKNOWN_ENVIRONMENT: Unplaced = Unplaced {
-    reason: "the check declares an environment Torlek does not know",
-    next_action: "declare `environment = \"sandbox\"`",
-};
+/// How a host run is isolated: not at all, by the owner's own setting `key`.
+pub(super) fn host_isolation(key: &str) -> String {
+    format!("no sandbox: {key} = \"off\"")
+}
 
-/// How a host run is isolated: not at all, by the owner's own setting.
-pub(super) const HOST_ISOLATION: &str = "no sandbox: agents.sandbox = \"off\"";
-
-/// Where a check runs under the owner's setting.
+/// Where a check runs under its project's mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Placement {
     /// On the host, as the owner's approved commands run.
@@ -58,26 +76,26 @@ pub(super) fn placement(setting: AgentSandbox, declared: &str) -> Placement {
         .find(|known| known.as_str() == declared)
     else {
         // The configuration refuses any other name; a check is never run on a guess.
-        return Placement::Unavailable(UNKNOWN_ENVIRONMENT);
+        return Placement::Unavailable(Unplaced::UnknownEnvironment);
     };
     match (declared, setting) {
         (ExecutionEnvironment::Docker, AgentSandbox::Off) => {
-            Placement::Unavailable(DOCKER_UNDER_OFF)
+            Placement::Unavailable(Unplaced::DockerUnderOff)
         }
         (ExecutionEnvironment::Docker, AgentSandbox::Required) => Placement::Docker,
         (_, AgentSandbox::Off) => Placement::Host,
         (ExecutionEnvironment::Native, AgentSandbox::Required) => {
-            Placement::Unavailable(NATIVE_UNDER_REQUIRED)
+            Placement::Unavailable(Unplaced::NativeUnderRequired)
         }
         (ExecutionEnvironment::Sandbox, AgentSandbox::Required) => Placement::Sandbox,
     }
 }
 
 /// What a host run records as where it ran.
-pub(super) fn ran_on_host() -> Ran {
+pub(super) fn ran_on_host(isolation: String) -> Ran {
     Ran {
         environment: ExecutionEnvironment::Native.as_str().to_owned(),
-        isolation: HOST_ISOLATION.to_owned(),
+        isolation,
     }
 }
 
@@ -260,14 +278,14 @@ mod tests {
             (
                 AgentSandbox::Required,
                 "native",
-                Placement::Unavailable(NATIVE_UNDER_REQUIRED),
+                Placement::Unavailable(Unplaced::NativeUnderRequired),
             ),
             (AgentSandbox::Off, "sandbox", Placement::Host),
             (AgentSandbox::Off, "native", Placement::Host),
             (
                 AgentSandbox::Off,
                 "docker",
-                Placement::Unavailable(DOCKER_UNDER_OFF),
+                Placement::Unavailable(Unplaced::DockerUnderOff),
             ),
             (AgentSandbox::Required, "docker", Placement::Docker),
         ] {
@@ -283,7 +301,7 @@ mod tests {
     fn an_unknown_environment_runs_nowhere() {
         assert_eq!(
             placement(AgentSandbox::Off, "vm"),
-            Placement::Unavailable(UNKNOWN_ENVIRONMENT)
+            Placement::Unavailable(Unplaced::UnknownEnvironment)
         );
     }
 

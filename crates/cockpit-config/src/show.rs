@@ -1,5 +1,6 @@
 //! `config show`: every effective value with its source, one `key = value  # source` per line.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -7,10 +8,11 @@ use toml::{Table, Value};
 
 use crate::{
     ASLEEP_EXPIRY_DAYS, AgentSandbox, ConfigFile, DesktopSession, EffectiveConfig,
-    IDLE_SLEEP_AFTER_MINUTES, Source,
+    IDLE_SLEEP_AFTER_MINUTES, Source, Sourced,
 };
 
-const UNSET: &str = "<unset>";
+/// How a key the owner's file does not set is shown.
+pub const UNSET: &str = "<unset>";
 
 pub fn render(config: &EffectiveConfig) -> String {
     let layout = &config.layout;
@@ -273,20 +275,26 @@ pub fn render(config: &EffectiveConfig) -> String {
         &config.tasks_cross_project_open_max.value.to_string(),
         &config.tasks_cross_project_open_max.source,
     ));
-    let session_settings = SessionSettings {
-        idle_sleep_after: config.idle_sleep_after.value,
-        asleep_expiry: config.asleep_expiry.value,
-        desktop_session: config.agents_desktop_session.value,
-        sandbox: config.agents_sandbox.value,
-    };
     let sources = [
         &config.idle_sleep_after.source,
         &config.asleep_expiry.source,
         &config.agents_desktop_session.source,
         &config.agents_sandbox.source,
-    ];
-    for ((key, value), source) in session_settings.rendered().into_iter().zip(sources) {
-        lines.push(line(key, &value, source));
+    ]
+    .into_iter()
+    .chain(
+        config
+            .agents_project_sandbox
+            .values()
+            .map(|mode| &mode.source),
+    );
+    for ((key, value), source) in config
+        .session_settings()
+        .rendered()
+        .into_iter()
+        .zip(sources)
+    {
+        lines.push(line(&key, &value, source));
     }
     lines.push(line(
         "agents.confined_runs",
@@ -449,18 +457,70 @@ pub fn render(config: &EffectiveConfig) -> String {
 
 /// The owner settings a running daemon holds from its start until `cockpit config reload`
 /// (#354), the others it reads at each use or only at its start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSettings {
     pub idle_sleep_after: Duration,
     pub asleep_expiry: Duration,
     pub desktop_session: DesktopSession,
+    /// The mode of every project `project_sandbox` does not name.
     pub sandbox: AgentSandbox,
+    /// The owner's exceptions to `sandbox`, by project name (#1520).
+    pub project_sandbox: BTreeMap<String, AgentSandbox>,
+}
+
+/// The key of the owner's file that sets `project`'s own mode (#1520).
+pub fn project_sandbox_key(project: &str) -> String {
+    format!("agents.project_sandbox.{project}")
+}
+
+/// The key of the mode every project without its own runs in.
+pub const SANDBOX_KEY: &str = "agents.sandbox";
+
+impl EffectiveConfig {
+    /// What a running daemon holds of this configuration.
+    pub fn session_settings(&self) -> SessionSettings {
+        SessionSettings {
+            idle_sleep_after: self.idle_sleep_after.value,
+            asleep_expiry: self.asleep_expiry.value,
+            desktop_session: self.agents_desktop_session.value,
+            sandbox: self.agents_sandbox.value,
+            project_sandbox: self
+                .agents_project_sandbox
+                .iter()
+                .map(|(project, mode)| (project.clone(), mode.value))
+                .collect(),
+        }
+    }
+
+    /// How `project`'s new sessions run, with the line that says so (#1520).
+    pub fn sandbox_of(&self, project: &str) -> &Sourced<AgentSandbox> {
+        self.agents_project_sandbox
+            .get(project)
+            .unwrap_or(&self.agents_sandbox)
+    }
 }
 
 impl SessionSettings {
+    /// How `project`'s new sessions run: its own mode, or the default (#1520).
+    pub fn sandbox_of(&self, project: &str) -> AgentSandbox {
+        self.project_sandbox
+            .get(project)
+            .copied()
+            .unwrap_or(self.sandbox)
+    }
+
+    /// The key [`Self::sandbox_of`] read, for a message to name.
+    pub fn sandbox_key_of(&self, project: &str) -> String {
+        if self.project_sandbox.contains_key(project) {
+            project_sandbox_key(project)
+        } else {
+            SANDBOX_KEY.to_owned()
+        }
+    }
+
     /// Each setting's key and value as the owner's file writes them, in `config show`'s order.
-    pub fn rendered(&self) -> [(&'static str, String); 4] {
-        [
+    pub fn rendered(&self) -> Vec<(String, String)> {
+        let mut rendered: Vec<(String, String)> = [
             (
                 IDLE_SLEEP_AFTER_MINUTES.key,
                 IDLE_SLEEP_AFTER_MINUTES
@@ -475,11 +535,18 @@ impl SessionSettings {
                 "agents.desktop_session",
                 Value::from(self.desktop_session.as_str()).to_string(),
             ),
-            (
-                "agents.sandbox",
-                Value::from(self.sandbox.as_str()).to_string(),
-            ),
+            (SANDBOX_KEY, Value::from(self.sandbox.as_str()).to_string()),
         ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+        rendered.extend(self.project_sandbox.iter().map(|(project, mode)| {
+            (
+                project_sandbox_key(project),
+                Value::from(mode.as_str()).to_string(),
+            )
+        }));
+        rendered
     }
 }
 

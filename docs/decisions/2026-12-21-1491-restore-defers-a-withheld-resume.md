@@ -12,8 +12,9 @@ restore moved four Claude sessions with named conversations to `failed`.
   `failed` (`Lifecycle::restore_deferral` in `crates/cockpit-sessions/src/lifecycle.rs`). The
   probe runs once per daemon start, so the refusal describes the provider at that start, not
   the session; a wake after a start that finds `resume` again reopens the conversation. A real
-  launch failure, a missing conversation, a sandbox change, or a provider that never offers
-  `resume` still fails the reopen.
+  launch failure, a missing conversation, or a provider that never offers `resume` still fails
+  the reopen. So does a session with no recorded sandbox mode; a changed sandbox setting no
+  longer does (#1520).
 - **A missing launch environment name takes away what it is set for.** Claude Code ignores a
   variable it does not read, so a lost name never stops a launch or a resume
   (`environment_blocks` in `crates/cockpit-claude/src/probe.rs`). The SessionEnd hook timeout

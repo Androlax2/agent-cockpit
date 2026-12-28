@@ -34,6 +34,7 @@ pub use skill_pack::SkillPackSettings;
 pub use storage::StorageSettings;
 pub use usage::{Economy, Pacing, UsageSettings};
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -58,7 +59,7 @@ pub use provider_credential::{
     credential_variable_to_save, provider_credential_state, provider_credentials_dir,
     read_provider_credential, save_provider_credential,
 };
-pub use show::{SessionSettings, render};
+pub use show::{SANDBOX_KEY, SessionSettings, UNSET, project_sandbox_key, render};
 pub use start_files::{FileState, KNOWN_PROVIDERS, RecordedFile, StartFile, StartFileSnapshot};
 pub use token_file::{TokenFileError, TokenWriteError, remove_secret_file, token_file_mode};
 
@@ -185,6 +186,9 @@ pub struct EffectiveConfig {
     pub agents_desktop_session: Sourced<DesktopSession>,
     /// Whether launched agents run in the sandbox (#61); only the owner turns it off.
     pub agents_sandbox: Sourced<AgentSandbox>,
+    /// The projects whose mode is not `agents_sandbox`, by project name (#1520);
+    /// [`EffectiveConfig::sandbox_of`] reads both.
+    pub agents_project_sandbox: BTreeMap<String, Sourced<AgentSandbox>>,
     /// Whether approved runs are confined (#1387); only the owner turns it off.
     pub agents_confined_runs: Sourced<ConfinedRuns>,
     /// Whether the TUI rings the terminal bell when a session needs the owner (#682).
@@ -450,6 +454,7 @@ struct ResultsTable {
 struct AgentsTable {
     desktop_session: Option<Spanned<DesktopSession>>,
     sandbox: Option<Spanned<AgentSandbox>>,
+    project_sandbox: Option<BTreeMap<String, Spanned<AgentSandbox>>>,
     confined_runs: Option<Spanned<ConfinedRuns>>,
 }
 
@@ -600,6 +605,7 @@ pub fn load(
         asleep_expiry: asleep_expiry(&layers)?,
         agents_desktop_session: agents_desktop_session(&layers),
         agents_sandbox: agents_sandbox(&layers),
+        agents_project_sandbox: agents_project_sandbox(&layers)?,
         agents_confined_runs: agents_confined_runs(&layers),
         tui_attention_bell: tui_attention_bell(&layers),
         checks: checks(&layers)?,
@@ -1056,6 +1062,31 @@ fn agents_sandbox(layers: &[Layer]) -> Sourced<AgentSandbox> {
         resolved = Sourced::new(*value.get_ref(), layer.source_at(value.span()));
     }
     resolved
+}
+
+fn agents_project_sandbox(
+    layers: &[Layer],
+) -> Result<BTreeMap<String, Sourced<AgentSandbox>>, ConfigError> {
+    let mut resolved = BTreeMap::new();
+    for layer in layers {
+        let projects = layer
+            .settings
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.get_ref().project_sandbox.as_ref());
+        for (project, value) in projects.into_iter().flatten() {
+            let source = layer.source_at(value.span());
+            if !usage::is_project_name(project) {
+                return Err(ConfigError::Invalid {
+                    key: show::project_sandbox_key(project),
+                    source,
+                    reason: usage::NOT_A_PROJECT_NAME.to_owned(),
+                });
+            }
+            resolved.insert(project.clone(), Sourced::new(*value.get_ref(), source));
+        }
+    }
+    Ok(resolved)
 }
 
 fn agents_confined_runs(layers: &[Layer]) -> Sourced<ConfinedRuns> {

@@ -620,8 +620,8 @@ impl Sandbox {
                 "agents.sandbox = \"required\"",
                 format!(
                     "no sandbox backend on this host: {reason}; the launch is refused rather \
-                     than run unsandboxed; agents.sandbox = \"off\" in the owner's file runs \
-                     agents unsandboxed"
+                     than run unsandboxed; agents.sandbox = \"off\" in the owner's file, or the \
+                     project's own agents.project_sandbox entry, runs new sessions unsandboxed"
                 ),
             )),
         }

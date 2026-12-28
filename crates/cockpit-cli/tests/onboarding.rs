@@ -289,6 +289,7 @@ fn session() -> SessionView {
         inbound_message: None,
         compaction_threshold: None,
         sign_in_needed: None,
+        kept_sandbox: None,
         quota_stop: None,
     }
 }
@@ -448,6 +449,25 @@ async fn an_unsandboxed_choice_is_named_loudly() {
             "an unsandboxed agent can reach the owner socket and act as the owner, so Torlek's \
              grants only hold under the sandbox"
         ),
+        "{checklist}"
+    );
+}
+
+/// #1520: the owner sees each project whose agents do not follow the default.
+#[tokio::test]
+async fn the_sandbox_step_lists_a_projects_own_mode_beside_the_default() {
+    let home = Home::new();
+    home.write_owner_config("[agents.project_sandbox]\napp = \"off\"\n");
+
+    let output = home.against(&Daemon::ready(), &["init"]).await;
+
+    let checklist = text(&output.stdout);
+    assert!(
+        checklist.contains("the sandbox is on (product default)"),
+        "{checklist}"
+    );
+    assert!(
+        checklist.contains("app: its own mode, agents.project_sandbox.app = \"off\" ("),
         "{checklist}"
     );
 }

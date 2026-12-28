@@ -491,6 +491,19 @@ impl Home {
             .unwrap();
         write.commit().await.unwrap();
     }
+
+    /// The state database of a session launched before #61 recorded how.
+    async fn forget_sandbox_launches(&self) {
+        let database = self.database.lock().unwrap().clone().unwrap();
+        let write = database.write().await.unwrap();
+        for statement in [
+            "DELETE FROM sandbox_launch_lines",
+            "DELETE FROM sandbox_launches",
+        ] {
+            write.execute(statement, ()).await.unwrap();
+        }
+        write.commit().await.unwrap();
+    }
 }
 
 impl Drop for Home {
@@ -1919,10 +1932,10 @@ async fn an_interrupted_restart_restored_while_the_provider_withholds_resume_is_
     home.still_logged(1).await;
 }
 
-/// #1491: a conversation the owner's new sandbox setting cannot reach would never wake, so
-/// the interrupted restart fails as before instead of waiting asleep.
+/// #1520: the session keeps its first launch's mode, so a changed setting does not keep its
+/// interrupted restart from waiting asleep (#1491).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_interrupted_restart_restored_without_resume_after_a_sandbox_change_is_left_failed() {
+async fn an_interrupted_restart_restored_without_resume_after_a_sandbox_change_is_left_asleep() {
     let home = Home::new();
     let daemon = home.start(BASELINE, settings()).await;
     let client = connect(&daemon).await;
@@ -1936,6 +1949,28 @@ async fn an_interrupted_restart_restored_without_resume_after_a_sandbox_change_i
     sandboxed.owner.sandbox = cockpit_config::AgentSandbox::Required;
 
     let daemon = home.start(WITHHOLDING_RESUME, sandboxed).await;
+
+    let client = connect(&daemon).await;
+    let deferred = sessions(&client, false).await;
+    assert_eq!(deferred[0].state, SessionStateView::Asleep, "{deferred:?}");
+}
+
+/// #1520: a session whose first launch's mode is not recorded would never wake, so its
+/// interrupted restart fails instead of waiting asleep (#1491).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_restart_restored_without_resume_or_a_sandbox_record_is_left_failed() {
+    let home = Home::new();
+    let daemon = home.start(BASELINE, settings()).await;
+    let client = connect(&daemon).await;
+    let root = home.project(&client).await;
+    let started = new_session(&client, &root, None).await;
+    home.launches(1).await;
+    drop(client);
+    home.leave_stopping(&started.id, "restart").await;
+    home.forget_sandbox_launches().await;
+    home.stop(daemon);
+
+    let daemon = home.start(WITHHOLDING_RESUME, settings()).await;
 
     let client = connect(&daemon).await;
     let failed = sessions(&client, false).await;

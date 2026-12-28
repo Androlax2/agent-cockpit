@@ -5,8 +5,10 @@ mod host;
 mod launch;
 mod project;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use cockpit_config::Sourced;
 pub use cockpit_config::{AgentSandbox, EffectiveConfig, ExecutionEnvironment, ProjectNeeds};
 pub use compose::{
     COMPOSE_FILES, ComposeFile, ComposeFinding, ComposeProblem, scan, service_names,
@@ -308,6 +310,10 @@ pub struct HostFacts {
     /// The owner's `agents.sandbox` as the daemon applies it now: what it last read, at its
     /// start or at a `config reload`, which the owner's file may no longer say (#963).
     pub sandbox_setting: AgentSandbox,
+    /// The owner's exceptions to it by project name, as the daemon applies them now (#1520).
+    pub project_sandbox: BTreeMap<String, AgentSandbox>,
+    /// The name of every registered project: an exception for any other applies to nothing.
+    pub registered_projects: Vec<String>,
     /// The native sandbox the daemon's start probed (#829): what launches under `required`
     /// run in, or why none can.
     pub sandbox_backend: Result<String, String>,
@@ -393,6 +399,55 @@ pub struct PushFacts {
     pub gitleaks: Option<Result<String, String>>,
 }
 
+/// The mode of one project's agents, or of every project's without an exception (#1520).
+#[derive(Debug)]
+pub(crate) struct SandboxMode<'config> {
+    /// The key of the owner's file that decides it.
+    pub(crate) key: String,
+    /// What the daemon applies now.
+    pub(crate) applied: AgentSandbox,
+    /// What the owner's file says, when the daemon applies something else (#963).
+    pub(crate) unapplied: Option<&'config Sourced<AgentSandbox>>,
+}
+
+impl HostFacts {
+    pub(crate) fn sandbox_mode<'config>(
+        &self,
+        config: Option<&'config EffectiveConfig>,
+        project: Option<&str>,
+    ) -> SandboxMode<'config> {
+        let applied = project
+            .and_then(|project| self.project_sandbox.get(project))
+            .copied()
+            .unwrap_or(self.sandbox_setting);
+        let is_exception = project.is_some_and(|project| match config {
+            Some(config) => config.agents_project_sandbox.contains_key(project),
+            None => self.project_sandbox.contains_key(project),
+        });
+        let written = config.map(|config| match project {
+            Some(project) => config.sandbox_of(project),
+            None => &config.agents_sandbox,
+        });
+        SandboxMode {
+            key: match project {
+                Some(project) if is_exception => cockpit_config::project_sandbox_key(project),
+                _ => cockpit_config::SANDBOX_KEY.to_owned(),
+            },
+            applied,
+            unapplied: written.filter(|written| written.value != applied),
+        }
+    }
+}
+
+impl ProjectFacts {
+    /// The project's name, when the directory is a registered checkout.
+    pub(crate) fn registered_name(&self) -> Option<&str> {
+        self.checkout
+            .as_ref()
+            .map(|checkout| checkout.project.as_str())
+    }
+}
+
 /// The report for this host and, with `project`, for that project: `config` is the
 /// effective configuration loaded with the project's own file, or why it cannot be read.
 pub fn assess(
@@ -402,21 +457,11 @@ pub fn assess(
 ) -> Report {
     let mut requirements = vec![host::config(config), host::platform(&host.platform)];
     requirements.push(host::tmux(&host.tmux));
-    let unapplied_sandbox = config
-        .as_ref()
-        .ok()
-        .map(|config| &config.agents_sandbox)
-        .filter(|written| written.value != host.sandbox_setting);
-    requirements.push(match unapplied_sandbox {
-        Some(written) => {
-            host::unapplied_sandbox(written, host.sandbox_setting, &host.sandbox_backend)
-        }
-        None => host::sandbox(
-            host.sandbox_setting,
-            &host.sandbox_backend,
-            host.shared_desktop_refusal.as_deref(),
-        ),
-    });
+    requirements.extend(host::sandboxes(
+        host,
+        config.as_ref().ok(),
+        project.and_then(ProjectFacts::registered_name),
+    ));
     requirements.extend(host::providers(&host.providers));
     requirements.push(host::resource_controls(&host.controls));
     requirements.push(host::session_controls(&host.session_controls));

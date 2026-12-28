@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cockpit_authorization::{Permission, Scope};
-use cockpit_config::StartFileSnapshot;
+use cockpit_config::{AgentSandbox, StartFileSnapshot};
 use cockpit_processes::{ExecutionId, LaunchSpec, Phase, Supervisor, Termination};
 use cockpit_projects::{Checkout, CheckoutKind, Git, Holder};
 use cockpit_provider_api::{
@@ -229,7 +229,7 @@ impl Sessions {
             git,
             providers,
             desktop_environment: Mutex::new(Vec::new()),
-            owner_settings: Mutex::new(settings.owner),
+            owner_settings: Mutex::new(settings.owner.clone()),
             settings,
             session_dirs,
             session_temps,
@@ -355,10 +355,10 @@ impl Sessions {
 
     /// The owner's session settings in force now.
     pub fn owner_settings(&self) -> cockpit_config::SessionSettings {
-        *self
-            .owner_settings
+        self.owner_settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Replaces the owner's session settings for every later launch and sessions pass, and
@@ -468,6 +468,17 @@ impl Sessions {
             .blocking("resolve the directory", move || canonical_dir(request.dir))
             .await?;
         let (checkout, relative) = self.checkout_containing(&dir).await?;
+        // Before the clone and the session exist: an approved start may have waited while the
+        // owner changed the project's mode. The launch checks again.
+        {
+            let read = self.database.read().await?;
+            self.new_session_sandbox(
+                &read,
+                checkout.project.as_str(),
+                request.started_by.as_ref(),
+            )
+            .await?;
+        }
         let checkout = match &request.clone_branch {
             Some(branch) => {
                 cockpit_projects::create_parallel_clone(
@@ -593,8 +604,7 @@ impl Sessions {
     /// Restarts a running session's agent on the current start files (`restart --all` and
     /// its deferred restart), keeping its finished label; the caller holds its lock.
     async fn restart_locked(&self, lock: &Operation, id: &SessionId) -> Result<Session, Error> {
-        // Checked before the stop: the setting may have changed since the restart was
-        // deferred, and a refused restart keeps its agent running (#969).
+        // Checked before the stop: a refused restart keeps its agent running (#969).
         self.restart_conversation(&self.get(id).await?).await?;
         self.restart_from(lock, id, &[SessionState::Running], LaunchPurpose::Upkeep)
             .await
@@ -741,7 +751,7 @@ impl Sessions {
             });
         }
         let conversation = self.resumable(&session, "wake")?;
-        self.refuse_sandbox_change(&session, "wake").await?;
+        self.recorded_sandbox(&session, "wake").await?;
         // Waking reopens the conversation as resume does, so it is refused the same way.
         self.refuse_if_agent_alive_elsewhere(&session, "wake")
             .await?;
@@ -776,7 +786,7 @@ impl Sessions {
         let operation = self.lock(id).await;
         let session = self.get(id).await?;
         let conversation = self.resumable(&session, "resume")?;
-        self.refuse_sandbox_change(&session, "resume").await?;
+        self.recorded_sandbox(&session, "resume").await?;
         self.refuse_if_agent_alive_elsewhere(&session, "resume")
             .await?;
         if matches!(session.state, SessionState::Ended | SessionState::Failed) {
@@ -1055,9 +1065,10 @@ impl Sessions {
             return Ok(Restored::StopFinished(id, stopped.state));
         }
         if let Some(reason) = self.restore_deferral(&stopped) {
-            // A sandbox change could never be woken, so it fails below, as in `restore_one`.
-            match self.refuse_sandbox_change(&stopped, "restart").await {
-                Ok(()) => {
+            // One without a recorded mode could never be woken, so it fails below, as in
+            // `restore_one`.
+            match self.recorded_sandbox(&stopped, "restart").await {
+                Ok(_) => {
                     return match self.defer_restore(&stopped, reason).await {
                         Err(error) if !error.is_database() => {
                             self.fail_restore(&stopped, format!("restore failed: {error}"))
@@ -1120,8 +1131,8 @@ impl Sessions {
                 .fail_restore(session, format!("restore refused: {error}"))
                 .await;
         }
-        match self.refuse_sandbox_change(session, "restore").await {
-            Ok(()) => {}
+        match self.recorded_sandbox(session, "restore").await {
+            Ok(_) => {}
             Err(error) if error.is_database() => return Err(error),
             Err(error) => {
                 return self
@@ -1995,45 +2006,107 @@ impl Sessions {
         Ok(Conversation::Resume(conversation))
     }
 
-    /// Refuses to launch `session`'s conversation again when the owner's sandbox setting no
-    /// longer matches its first launch (#969). A sandboxed agent's home is the session's own
-    /// folder, so its provider keeps the conversation there; an unsandboxed one keeps it in
-    /// the owner's home. Neither agent sees the other's, so the launch could only fail, and
-    /// copying the conversation in would show a sandboxed agent what an unsandboxed one read.
-    async fn refuse_sandbox_change(
+    /// How `session`'s first launch ran, which every later one keeps (#1520); `None` before
+    /// any. A sandboxed agent's home is the session's own folder and an unsandboxed one's is
+    /// the owner's, and neither sees the conversation the provider keeps in the other's
+    /// (#969). A launch without its record refuses the next one: guessing could run a
+    /// sandboxed session's conversation with the owner's rights.
+    async fn recorded_sandbox(
         &self,
         session: &Session,
         operation: &'static str,
-    ) -> Result<(), Error> {
-        // An unnamed conversation has had no turn to lose (#647).
-        if session.conversation.is_none() {
-            return Ok(());
+    ) -> Result<Option<AgentSandbox>, Error> {
+        let read = self.database.read().await?;
+        match cockpit_sandbox::first_launch_was_sandboxed(&read, session.id.as_str()).await? {
+            Some(true) => Ok(Some(AgentSandbox::Required)),
+            Some(false) => Ok(Some(AgentSandbox::Off)),
+            None if session.launch.is_none() => Ok(None),
+            None => Err(Error::CannotResume {
+                session: session.id.clone(),
+                operation,
+                reason: "Torlek holds no record of whether its first launch ran sandboxed; \
+                         start a new session"
+                    .to_owned(),
+            }),
         }
-        let first_was_sandboxed = {
-            let read = self.database.read().await?;
-            cockpit_sandbox::first_launch_was_sandboxed(&read, session.id.as_str()).await?
-        };
-        // A named conversation without evidence was launched before #61 recorded any, all
-        // unsandboxed, so it is in the owner's home.
-        let first_was_sandboxed = first_was_sandboxed.unwrap_or(false);
-        let is_sandboxed = self.owner_settings().sandbox == cockpit_config::AgentSandbox::Required;
-        if first_was_sandboxed == is_sandboxed {
-            return Ok(());
+    }
+
+    /// How `session`, of `project`, runs at its next launch: as its first one did, else as a
+    /// new session of the project does.
+    async fn session_sandbox(
+        &self,
+        session: &Session,
+        project: &str,
+        operation: &'static str,
+    ) -> Result<AgentSandbox, Error> {
+        if let Some(recorded) = self.recorded_sandbox(session, operation).await? {
+            return Ok(recorded);
         }
-        let reason = if first_was_sandboxed {
-            "it was first launched sandboxed, so its conversation is in the session's own \
-             home, which an unsandboxed agent does not use; run it again with \
-             agents.sandbox = \"required\" or start a new session"
-        } else {
-            "it was first launched with the sandbox off, so its conversation is in the \
-             owner's home, which a sandboxed agent never sees; run it again with \
-             agents.sandbox = \"off\" or start a new session"
+        let read = self.database.read().await?;
+        self.new_session_sandbox(&read, project, session.started_by.as_ref())
+            .await
+    }
+
+    /// How a new session of `project` runs: the project's mode in the owner's settings
+    /// (#1520). Refused when that is unsandboxed and `started_by`, the session asking for it,
+    /// is not known to run unsandboxed itself: a sandboxed one would leave its sandbox
+    /// through the prompt it gives the new agent.
+    pub async fn new_session_sandbox(
+        &self,
+        connection: &cockpit_turso::sql::Connection,
+        project: &str,
+        started_by: Option<&SessionId>,
+    ) -> Result<AgentSandbox, Error> {
+        let owner = self.owner_settings();
+        let mode = owner.sandbox_of(project);
+        let (AgentSandbox::Off, Some(asker)) = (mode, started_by) else {
+            return Ok(mode);
         };
-        Err(Error::CannotResume {
-            session: session.id.clone(),
-            operation,
-            reason: reason.to_owned(),
+        // Its latest launch: the one the asking agent runs in.
+        let asker_evidence =
+            cockpit_sandbox::latest_for_session(connection, asker.as_str()).await?;
+        let is_asker_unsandboxed = asker_evidence.is_some_and(|evidence| {
+            matches!(
+                evidence.enforcement,
+                cockpit_sandbox::Enforcement::Unsandboxed { .. }
+            )
+        });
+        if is_asker_unsandboxed {
+            return Ok(mode);
+        }
+        Err(Error::StartLeavesSandbox {
+            asker: asker.clone(),
+            project: project.to_owned(),
+            key: owner.sandbox_key_of(project),
         })
+    }
+
+    /// What the owner reads of a session whose recorded mode is not its project's any more
+    /// (#1520); `None` while they agree, and before its first launch.
+    pub async fn kept_sandbox(&self, session: &Session) -> Result<Option<String>, Error> {
+        let read = self.database.read().await?;
+        let Some(was_sandboxed) =
+            cockpit_sandbox::first_launch_was_sandboxed(&read, session.id.as_str()).await?
+        else {
+            return Ok(None);
+        };
+        drop(read);
+        let recorded = if was_sandboxed {
+            AgentSandbox::Required
+        } else {
+            AgentSandbox::Off
+        };
+        let checkout = match self.checkout_containing(&session.working_dir).await {
+            Ok((checkout, _)) => checkout,
+            // An ended session outlives its checkout, and then no project's mode applies.
+            Err(Error::NotInProject { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(kept_sandbox(
+            &self.owner_settings(),
+            checkout.project.as_str(),
+            recorded,
+        ))
     }
 
     /// The conversation a restart launches: the session's own, or a new one while its
@@ -2041,13 +2114,12 @@ impl Sessions {
     /// its agent's first report, so an unnamed one has had no turn to lose. Decided on the
     /// session alone, the same before the stop, after it and on restore.
     async fn restart_conversation(&self, session: &Session) -> Result<Conversation, Error> {
+        self.recorded_sandbox(session, "restart").await?;
         if session.conversation.is_none() {
             self.provider(Some(session.provider.as_str()))?;
             return Ok(Conversation::New);
         }
-        let conversation = self.resumable(session, "restart")?;
-        self.refuse_sandbox_change(session, "restart").await?;
-        Ok(conversation)
+        self.resumable(session, "restart")
     }
 
     /// [`store::transition`] in a transaction of its own.
@@ -2416,7 +2488,9 @@ impl Sessions {
         // before anything is reserved. The agent gets its whole checkout,
         // not just the folder it starts in: Git and the project's own files live at its root.
         let output_project = checkout.project.as_str().to_owned();
-        let setting = self.owner_settings().sandbox;
+        let setting = self
+            .session_sandbox(&session, &output_project, "launch")
+            .await?;
         let github = self.github_access(setting, &output_project).await?;
         let route = self.account_route(&session, kind).await?;
         let account = self
@@ -2494,7 +2568,7 @@ impl Sessions {
             Some(block) => with_container_ports(environment, &output_project, id, block),
             None => environment,
         };
-        let prepared = self.prepare_sandbox(
+        let mut prepared = self.prepare_sandbox(
             setting,
             id.as_str(),
             session.provider.as_str(),
@@ -2533,14 +2607,20 @@ impl Sessions {
             })
             .await?;
         }
-        if let cockpit_sandbox::Enforcement::Unsandboxed { reason } = &prepared.evidence.enforcement
+        let owner = self.owner_settings();
+        let kept = kept_sandbox(&owner, &output_project, setting);
+        if let cockpit_sandbox::Enforcement::Unsandboxed { reason } =
+            &mut prepared.evidence.enforcement
         {
+            *reason = kept.unwrap_or_else(|| unsandboxed_reason(&owner, &output_project));
             tracing::warn!(
                 session = %id,
                 %reason,
                 "an agent launches UNSANDBOXED: {}",
                 cockpit_config::UNSANDBOXED_RISK
             );
+        } else if let Some(kept) = kept {
+            tracing::info!(session = %id, "an agent launches sandboxed: {kept}");
         }
         // The execution is reserved in the transaction that records the launch, so a crash
         // never leaves one the session does not name (#256); the sandbox evidence is recorded
@@ -2984,9 +3064,18 @@ impl Sessions {
             .as_ref()
             .and_then(|launch| launch.account.clone());
         let (checkout, _) = self.checkout_containing(&session.working_dir).await?;
+        let setting = match self
+            .session_sandbox(session, checkout.project.as_str(), "relaunch")
+            .await
+        {
+            Ok(setting) => setting,
+            // Never relaunched, so never moved; its agent goes on where it is after the reset.
+            Err(Error::CannotResume { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         let chosen = self
             .launch_account(
-                self.owner_settings().sandbox,
+                setting,
                 session.provider.as_str(),
                 checkout.project.as_str(),
                 Some(&session.id),
@@ -3123,15 +3212,12 @@ impl Sessions {
 
     /// What each of `provider`'s accounts would bind as a sandboxed launch's sign-in (#968,
     /// #59), in the order a launch tries them, for `doctor` and `session new` to name the
-    /// files to write when there is none. Empty under `"off"` and for a provider that declares
-    /// no credential variable.
+    /// files to write when there is none. Empty for a provider that declares no credential
+    /// variable. The caller asks only where a launch is sandboxed.
     pub async fn sandbox_credential_state(
         &self,
         provider: &str,
     ) -> Result<Vec<cockpit_config::AccountCredentialState>, Error> {
-        if self.owner_settings().sandbox == cockpit_config::AgentSandbox::Off {
-            return Ok(Vec::new());
-        }
         let provider = Arc::clone(self.provider(Some(provider))?);
         let accounts = self.settings.accounts.of(provider.name().as_str());
         let environment = self.settings.owner_environment.clone();
@@ -3335,8 +3421,10 @@ impl Sessions {
     ) -> Result<Vec<cockpit_sandbox::Forward>, Error> {
         let session = self.get(id).await?;
         let (checkout, _) = self.checkout_containing(&session.working_dir).await?;
-        self.declared_forwards(self.owner_settings().sandbox, &checkout.path)
-            .await
+        let setting = self
+            .session_sandbox(&session, checkout.project.as_str(), "read the services of")
+            .await?;
+        self.declared_forwards(setting, &checkout.path).await
     }
 
     /// The services the project file in `checkout` declares (#880), as the forwards its
@@ -3390,7 +3478,9 @@ impl Sessions {
             .blocking("resolve the directory", move || canonical_dir(dir))
             .await?;
         let (checkout, _) = self.checkout_containing(&dir).await?;
-        let setting = self.owner_settings().sandbox;
+        let owner = self.owner_settings();
+        let setting = owner.sandbox_of(checkout.project.as_str());
+        let setting_key = owner.sandbox_key_of(checkout.project.as_str());
         let session_dir = self.session_dirs.join(DRY_RUN_SESSION);
         let trust = self.harness_trust(setting, &checkout).await;
         // As at launch, a parallel clone's command carries what it inherits from the checkout
@@ -3507,13 +3597,22 @@ impl Sessions {
                         .unwrap_or_else(cockpit_sandbox::ToolNeeds::none),
                     command,
                 )
-                .await?,
+                .await?
+                .map(|mut prepared| {
+                    if let cockpit_sandbox::Enforcement::Unsandboxed { reason } =
+                        &mut prepared.evidence.enforcement
+                    {
+                        *reason = unsandboxed_reason(&owner, checkout.project.as_str());
+                    }
+                    prepared
+                }),
             ),
             _ => None,
         };
         Ok(SandboxPreflight {
             provider: provider_name,
             setting,
+            setting_key,
             desktop: self.desktop_session(),
             command: command
                 .map(|command| command.program)
@@ -4627,12 +4726,41 @@ impl Drop for StagedCredentials {
     }
 }
 
+/// Why a new session of `project` runs unsandboxed, for its evidence and its log line.
+fn unsandboxed_reason(owner: &cockpit_config::SessionSettings, project: &str) -> String {
+    format!("no sandbox: {} = \"off\"", owner.sandbox_key_of(project))
+}
+
+/// That a session of `project` keeps its first launch's `recorded` mode (#1520); `None` when
+/// the owner's setting says the same.
+fn kept_sandbox(
+    owner: &cockpit_config::SessionSettings,
+    project: &str,
+    recorded: AgentSandbox,
+) -> Option<String> {
+    let current = owner.sandbox_of(project);
+    if current == recorded {
+        return None;
+    }
+    let kept = match recorded {
+        AgentSandbox::Required => "kept sandboxed",
+        AgentSandbox::Off => "kept unsandboxed",
+    };
+    Some(format!(
+        "{kept}, as its first launch ran; {} = \"{}\" applies to new sessions",
+        owner.sandbox_key_of(project),
+        current.as_str()
+    ))
+}
+
 /// What each gate of a launch of `provider` found, in launch order, without launching
 /// (#1250): what [`Sessions::sandbox_preflight`] reads with the launch's own code.
 #[derive(Debug, Clone)]
 pub struct SandboxPreflight {
     pub provider: String,
+    /// The project's mode (#1520), and the key of the owner's file that sets it.
     pub setting: cockpit_config::AgentSandbox,
+    pub setting_key: String,
     pub desktop: crate::DesktopSession,
     /// The program the provider's adapter starts, or why it refused to build the command.
     pub command: Result<PathBuf, String>,

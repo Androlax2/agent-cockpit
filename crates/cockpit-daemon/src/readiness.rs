@@ -170,7 +170,7 @@ async fn report(
             crate::root_route::requirement(&context).await,
         ])
         .collect();
-    let mut host = host_facts(&context);
+    let mut host = host_facts(&context).await?;
     // Each provider's status command takes its own time (opencode's most of a second), so
     // they are asked together and the report waits for the slowest, not for their sum (#1048).
     let mut sign_ins = tokio::task::JoinSet::new();
@@ -209,8 +209,18 @@ async fn report(
         }
         None => (None, None),
     };
+    let owner = context.sessions.owner_settings();
+    // A sandboxed sign-in matters to the project's sandboxed sessions, or to any project's.
+    let has_sandboxed_sessions = match &checkout {
+        Some(checkout) => {
+            owner.sandbox_of(checkout.project.as_str()) == cockpit_config::AgentSandbox::Required
+        }
+        None => std::iter::once(&owner.sandbox)
+            .chain(owner.project_sandbox.values())
+            .any(|mode| *mode == cockpit_config::AgentSandbox::Required),
+    };
     for fact in &mut host.providers {
-        if let Ok(found) = fact.found.as_mut() {
+        if has_sandboxed_sessions && let Ok(found) = fact.found.as_mut() {
             // A failure that is not the credential file's is no row about the file.
             found.sandbox_credentials = context
                 .sessions
@@ -232,7 +242,9 @@ async fn report(
     .map_err(|error| error.to_string())?;
     // Read beside the file it is compared with (#963): a `config reload` during the sign-in
     // probes above would otherwise leave the older setting against the newer file.
-    host.sandbox_setting = context.sessions.owner_settings().sandbox;
+    let owner = context.sessions.owner_settings();
+    host.sandbox_setting = owner.sandbox;
+    host.project_sandbox = owner.project_sandbox.clone();
     let Some(dir) = dir else {
         return Ok(with_daemon_lines(
             cockpit_readiness::assess(&host, &config, None),
@@ -247,7 +259,11 @@ async fn report(
     let needs_docker = matches!(&config, Ok(config) if cockpit_readiness::needs_docker(config));
     // Sandboxed sessions never reach the owner's engine (#856's table): under `required` the
     // project's own engine is the one that counts, and an unregistered directory has none.
-    let is_sandboxed = host.sandbox_setting == cockpit_config::AgentSandbox::Required;
+    let setting = match &checkout {
+        Some(checkout) => owner.sandbox_of(&checkout.project),
+        None => owner.sandbox,
+    };
+    let is_sandboxed = setting == cockpit_config::AgentSandbox::Required;
     let docker = if needs_docker && !is_sandboxed {
         Some(
             tokio::task::spawn_blocking(probe_docker)
@@ -495,11 +511,26 @@ fn sign_in_fact(fact: cockpit_provider_api::SignIn) -> SignInFacts {
     }
 }
 
-fn host_facts(context: &Context) -> HostFacts {
-    HostFacts {
+async fn host_facts(context: &Context) -> Result<HostFacts, String> {
+    let read = context
+        .database
+        .read()
+        .await
+        .map_err(|error| error.to_string())?;
+    let registered_projects = cockpit_projects::projects(&read)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|project| project.name.to_string())
+        .collect();
+    drop(read);
+    let owner = context.sessions.owner_settings();
+    Ok(HostFacts {
         platform: platform(context.sandbox.platform()),
         tmux: context.tmux.clone(),
-        sandbox_setting: context.sessions.owner_settings().sandbox,
+        sandbox_setting: owner.sandbox,
+        project_sandbox: owner.project_sandbox,
+        registered_projects,
         sandbox_backend: match context.sandbox.backend() {
             cockpit_sandbox::Backend::Native(native) => Ok(native.describe()),
             cockpit_sandbox::Backend::Missing { reason } => Err(reason.clone()),
@@ -508,7 +539,7 @@ fn host_facts(context: &Context) -> HostFacts {
         providers: context.providers.clone(),
         controls: control_facts(context.admission.support()),
         session_controls: control_facts(context.admission.session_support()),
-    }
+    })
 }
 
 fn control_facts(support: Vec<ControlSupport>) -> Vec<ControlFacts> {
@@ -735,6 +766,7 @@ pub(crate) fn launch_facts(
     cockpit_readiness::LaunchFacts {
         provider: preflight.provider.clone(),
         setting: preflight.setting,
+        setting_key: preflight.setting_key.clone(),
         desktop: preflight.desktop,
         command: preflight.command.clone(),
         backend: preflight.backend.clone(),

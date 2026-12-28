@@ -308,7 +308,7 @@ fn sandbox(
 ) -> cockpit_sandbox::Sandbox {
     let options = instance.options();
     let backend = cockpit_sandbox::Backend::probe(launcher, std::env::var_os("PATH").as_deref());
-    log_sandbox_setting(&config.agents_sandbox, &backend);
+    log_sandbox_settings(config, &backend);
     let layout_config_dir = environment
         .home_dir()
         .map(|home| {
@@ -358,9 +358,21 @@ fn sandbox(
     )
 }
 
-/// How `agents.sandbox` treats every launch with the `backend` the start probed, logged at
-/// the start and again by a reload that changes it.
-pub(crate) fn log_sandbox_setting(
+/// How `agents.sandbox` and each project's exception treat launches with the `backend` the
+/// start probed, logged at the start and again by a reload that changes one.
+pub(crate) fn log_sandbox_settings(
+    config: &cockpit_config::EffectiveConfig,
+    backend: &cockpit_sandbox::Backend,
+) {
+    log_sandbox_setting("agents.sandbox", &config.agents_sandbox, backend);
+    let settings = config.session_settings();
+    for (project, mode) in &config.agents_project_sandbox {
+        log_sandbox_setting(&settings.sandbox_key_of(project), mode, backend);
+    }
+}
+
+fn log_sandbox_setting(
+    key: &str,
     setting: &cockpit_config::Sourced<cockpit_config::AgentSandbox>,
     backend: &cockpit_sandbox::Backend,
 ) {
@@ -369,18 +381,18 @@ pub(crate) fn log_sandbox_setting(
             tracing::info!(
                 source = %setting.source,
                 backend = %native.describe(),
-                "agents.sandbox = \"required\": every agent launches in the native sandbox, reaching the network only through its own egress proxy; the owner decides a refused host with `torlek network`"
+                "{key} = \"required\": every agent launches in the native sandbox, reaching the network only through its own egress proxy; the owner decides a refused host with `torlek network`"
             );
         }
         (cockpit_config::AgentSandbox::Required, cockpit_sandbox::Backend::Missing { reason }) => {
             tracing::error!(
                 source = %setting.source,
-                "agents.sandbox = \"required\": no sandbox backend on this host: {reason}; every agent launch is refused until it is fixed or the owner sets agents.sandbox = \"off\""
+                "{key} = \"required\": no sandbox backend on this host: {reason}; every agent launch is refused until it is fixed or the owner sets {key} = \"off\""
             );
         }
         (cockpit_config::AgentSandbox::Off, _) => tracing::warn!(
             source = %setting.source,
-            "agents run UNSANDBOXED: agents.sandbox = \"off\"; {}",
+            "agents run UNSANDBOXED: {key} = \"off\"; {}",
             cockpit_config::UNSANDBOXED_RISK
         ),
     }

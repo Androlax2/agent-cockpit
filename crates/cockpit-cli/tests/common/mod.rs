@@ -184,6 +184,14 @@ impl TestHome {
         std::fs::write(file, kept).unwrap();
     }
 
+    #[allow(
+        dead_code,
+        reason = "not every test binary configures a project's mode"
+    )]
+    pub fn set_project_sandbox(&self, project: &str, mode: &str) {
+        self.set_owner_table("agents.project_sandbox", &format!("{project} = \"{mode}\""));
+    }
+
     pub fn base_command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         command

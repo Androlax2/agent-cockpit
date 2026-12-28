@@ -190,16 +190,19 @@ fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-/// Whether the owner's configuration may sandbox sessions, so a network grant matters: not
-/// under `agents.sandbox = "off"`. A configuration that cannot be read counts as may: `init`
+/// Whether the owner's configuration may sandbox `project`'s sessions, so a network grant
+/// matters: not where its mode is `"off"` (#1520). A configuration that cannot be read counts as may: `init`
 /// names that error, and an offer shown in vain beats one hidden.
-pub(crate) fn sessions_may_be_sandboxed() -> bool {
+pub(crate) fn sessions_may_be_sandboxed(project: &str) -> bool {
     let config = cockpit_config::load(&crate::profile::environment(), None, &[]);
-    may_be_sandboxed(&config.map_err(|error| error.to_string()))
+    may_be_sandboxed(&config.map_err(|error| error.to_string()), project)
 }
 
-pub(crate) fn may_be_sandboxed(config: &Result<cockpit_config::EffectiveConfig, String>) -> bool {
-    !matches!(config, Ok(config) if config.agents_sandbox.value == cockpit_config::AgentSandbox::Off)
+pub(crate) fn may_be_sandboxed(
+    config: &Result<cockpit_config::EffectiveConfig, String>,
+    project: &str,
+) -> bool {
+    !matches!(config, Ok(config) if config.sandbox_of(project).value == cockpit_config::AgentSandbox::Off)
 }
 
 /// The offer `project add` and `init` make to a project without the github.com grant.

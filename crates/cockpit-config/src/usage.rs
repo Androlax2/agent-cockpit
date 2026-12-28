@@ -236,7 +236,7 @@ pub(super) fn settings(layers: &[Layer]) -> Result<UsageSettings, ConfigError> {
     Ok(result)
 }
 
-const NOT_A_PROJECT_NAME: &str = "is not a project name: 1 to 64 ASCII letters, digits, `.`, `_` \
+pub(super) const NOT_A_PROJECT_NAME: &str = "is not a project name: 1 to 64 ASCII letters, digits, `.`, `_` \
      and `-`, not starting with `.` or `-`";
 
 /// A model or effort as a session's start takes it: the economy matches it word for word.
@@ -249,7 +249,7 @@ fn is_provider_word(word: &str) -> bool {
 
 /// `cockpit-projects`' rule for a project's name, so a setting no project could carry is
 /// refused instead of applying to nothing.
-fn is_project_name(name: &str) -> bool {
+pub(super) fn is_project_name(name: &str) -> bool {
     let is_plain =
         |character: char| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-');
     (1..=64).contains(&name.len()) && !name.starts_with(['.', '-']) && name.chars().all(is_plain)

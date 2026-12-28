@@ -1,11 +1,15 @@
 //! The requirements every host has, project or not.
 
+use std::collections::BTreeSet;
+
 use cockpit_config::{
     AccountCredentialState, AccountLoginState, AgentSandbox, ConfigFile, DEFAULT_ACCOUNT,
     EffectiveConfig, KNOWN_PROVIDERS, ProviderCredentialState, Sourced,
 };
 
-use crate::{ControlFacts, Platform, ProviderFacts, ProviderUnusable, Requirement, Status};
+use crate::{
+    ControlFacts, HostFacts, Platform, ProviderFacts, ProviderUnusable, Requirement, Status,
+};
 
 const RESTART: &str = "then restart the daemon";
 
@@ -75,11 +79,69 @@ pub(crate) fn tmux(tmux: &Result<String, String>) -> Requirement {
     }
 }
 
+/// How agents run. With `project`, a registered one, its own mode alone; else the default and
+/// a line per exception, written or still applied (#1520). Either way a line per written
+/// exception that names no registered project: what the owner chose applies to nothing.
+pub(crate) fn sandboxes(
+    host: &HostFacts,
+    config: Option<&EffectiveConfig>,
+    project: Option<&str>,
+) -> Vec<Requirement> {
+    let mode_line = |name: String, project: Option<&str>| {
+        let mode = host.sandbox_mode(config, project);
+        match mode.unapplied {
+            Some(written) => unapplied_sandbox(
+                name,
+                &mode.key,
+                written,
+                mode.applied,
+                &host.sandbox_backend,
+            ),
+            None => sandbox(
+                name,
+                &mode.key,
+                mode.applied,
+                &host.sandbox_backend,
+                host.shared_desktop_refusal.as_deref(),
+            ),
+        }
+    };
+    let mut requirements = vec![mode_line("sandbox".to_owned(), project)];
+    let written = config.map(|config| &config.agents_project_sandbox);
+    let exceptions: BTreeSet<&String> = written
+        .into_iter()
+        .flat_map(|written| written.keys())
+        .chain(host.project_sandbox.keys())
+        .collect();
+    for exception in exceptions {
+        let name = format!("sandbox of {exception}");
+        let is_registered = host.registered_projects.contains(exception);
+        match written.and_then(|written| written.get(exception)) {
+            Some(mode) if !is_registered => requirements.push(Requirement::needs(
+                name,
+                Status::MissingPrerequisite,
+                format!(
+                    "{} = \"{}\" ({}) names no registered project, so it applies to nothing",
+                    cockpit_config::project_sandbox_key(exception),
+                    mode.value.as_str(),
+                    mode.source
+                ),
+                "write the project's name as `torlek project list` shows it, register the project, or remove the line; then run `torlek config reload`",
+            )),
+            _ if project.is_none() => requirements.push(mode_line(name, Some(exception))),
+            _ => {}
+        }
+    }
+    requirements
+}
+
 /// How the owner's setting treats launches with the `backend` the daemon probed: `off` runs
 /// agents unsandboxed; `required` runs them in the native sandbox, or refuses every launch
 /// when the host has none, which blocks. It blocks too while the owner's shared desktop
 /// session is one the sandbox refuses (`shared_desktop_refusal`), as every launch is (#965).
-pub(crate) fn sandbox(
+fn sandbox(
+    name: String,
+    key: &str,
     setting: AgentSandbox,
     backend: &Result<String, String>,
     shared_desktop_refusal: Option<&str>,
@@ -87,14 +149,14 @@ pub(crate) fn sandbox(
     match (setting, backend) {
         (AgentSandbox::Required, Ok(_)) if let Some(refusal) = shared_desktop_refusal => {
             Requirement::needs(
-                "sandbox",
+                name,
                 Status::MissingPrerequisite,
-                format!("{refusal}; agents.sandbox = \"required\" refuses every agent launch"),
-                "set agents.desktop_session = \"withheld\" in the owner config and run `torlek config reload`; to run agents unsandboxed, with your rights, set agents.sandbox = \"off\" instead",
+                format!("{refusal}; {key} = \"required\" refuses every agent launch"),
+                format!("set agents.desktop_session = \"withheld\" in the owner config and run `torlek config reload`; to run agents unsandboxed, with your rights, set {key} = \"off\" instead"),
             )
         }
         (AgentSandbox::Required, Ok(backend)) => Requirement::available(
-            "sandbox",
+            name,
             format!(
                 "sandboxed: every agent runs in {backend} and reaches the network only through \
                  its own egress proxy; a host it may not reach is refused at once and you decide \
@@ -102,28 +164,28 @@ pub(crate) fn sandbox(
             ),
         ),
         (AgentSandbox::Required, Err(reason)) => Requirement::needs(
-            "sandbox",
+            name,
             Status::MissingPrerequisite,
             format!(
-                "no sandbox: {reason}; agents.sandbox = \"required\" refuses every agent launch"
+                "no sandbox: {reason}; {key} = \"required\" refuses every agent launch"
             ),
-            "fix what the detail names and restart the daemon; to run agents unsandboxed, with your rights, set agents.sandbox = \"off\" in the owner config and run `torlek config reload`",
+            format!("fix what the detail names and restart the daemon; to run agents unsandboxed, with your rights, set {key} = \"off\" in the owner config and run `torlek config reload`"),
         ),
         (AgentSandbox::Off, backend) => Requirement::available(
-            "sandbox",
+            name,
             format!(
-                "no sandbox: agents run UNSANDBOXED (agents.sandbox = \"off\"); {}",
+                "no sandbox: agents run UNSANDBOXED ({key} = \"off\"); {}",
                 cockpit_config::UNSANDBOXED_RISK
             ),
         )
         .with_advice(match backend {
             Ok(backend) => format!(
-                "agents.sandbox = \"required\" runs them in {backend}; there each session reaches \
+                "{key} = \"required\" runs them in {backend}; there each session reaches \
                  the network only through its own egress proxy, and you allow once, allow always or \
                  deny a refused host with `torlek network`"
             ),
             Err(reason) => format!(
-                "this host has no sandbox ({reason}); until it has, agents.sandbox = \
+                "this host has no sandbox ({reason}); until it has, {key} = \
                  \"required\" refuses every launch"
             ),
         }),
@@ -134,7 +196,9 @@ pub(crate) fn sandbox(
 /// it read before (#963): what the owner chose is not in force, so this blocks, and the next
 /// action is the command that applies the file rather than advice to write what it already
 /// says.
-pub(crate) fn unapplied_sandbox(
+fn unapplied_sandbox(
+    name: String,
+    key: &str,
     written: &Sourced<AgentSandbox>,
     applied: AgentSandbox,
     backend: &Result<String, String>,
@@ -157,10 +221,10 @@ pub(crate) fn unapplied_sandbox(
         _ => String::new(),
     };
     Requirement::needs(
-        "sandbox",
+        name,
         Status::MissingPrerequisite,
         format!(
-            "agents.sandbox = \"{}\" ({}) is not in force: the running daemon still applies \
+            "{key} = \"{}\" ({}) is not in force: the running daemon still applies \
              \"{}\", which it read before the setting changed, so {still}",
             written.value.as_str(),
             written.source,

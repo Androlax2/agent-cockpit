@@ -1,5 +1,7 @@
 # A conversation is launched again only under the sandbox setting of its session's first launch
 
+Status: partly superseded by `2026-12-28-1520-sandbox-mode-per-project.md`: the first launch decides, not the latest, and neither the conversation nor the owner's provider folders are ever shown to a sandboxed agent; the refusals are gone
+
 Issue #969. Decided by the worker: the smallest behaviour that never widens what a sandboxed
 agent reads.
 
@@ -22,5 +24,4 @@ agent reads.
   sandboxed agent. Not to be reopened without Theo's decision.
 - **Rejected:** showing the owner's provider folders to a sandboxed agent, for the same reason.
 
-Evidence: `crates/cockpit-daemon/tests/sandbox.rs` (`*first_launched*`,
-`a_refused_session_resumes_its_conversation_once_the_sandbox_is_off_again`).
+Evidence: `crates/cockpit-daemon/tests/sandbox_per_project.rs` (`*first_launched*`).

@@ -219,7 +219,9 @@ pub fn run(command: Command, deadline: Duration) -> ExitCode {
     };
     out!("{text}");
     match &reply {
-        Reply::ProjectAdded { project, .. } if crate::network::sessions_may_be_sandboxed() => {
+        Reply::ProjectAdded { project, .. }
+            if crate::network::sessions_may_be_sandboxed(&project.name) =>
+        {
             offer_github_grant(&project.name)
         }
         _ => ExitCode::SUCCESS,
