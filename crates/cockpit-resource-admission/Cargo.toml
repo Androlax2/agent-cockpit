@@ -11,7 +11,7 @@ cockpit-processes = { path = "../cockpit-processes" }
 cockpit-turso = { path = "../cockpit-turso" }
 # The freeze of a process-group execution (SIGSTOP/SIGCONT) without `unsafe`; the same pin
 # as cockpit-processes, so a signal change arrives as one reviewed bump.
-rustix = { version = "=1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "=1.1.7", default-features = false, features = ["process", "std"] }
 tokio = { version = "1", features = ["fs", "macros", "process", "rt", "time"] }
 
 [dev-dependencies]
